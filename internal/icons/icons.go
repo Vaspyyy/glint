@@ -186,6 +186,7 @@ var exts = func() map[string]def {
 	add(d("\ue777", theme.Purple, Code), "hs")
 	add(d("\ue62d", theme.Purple, Code), "ex", "exs")
 	add(d("\ue6a9", theme.Orange, Code), "zig")
+	add(d("\uf0e7", theme.Orange, Code), "rig")
 	add(d("\ue798", theme.Cyan, Code), "dart")
 	add(d("\U000f0844", theme.Green, Code), "vue")
 	add(d("\ue697", theme.Orange, Code), "svelte")

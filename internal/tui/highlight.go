@@ -32,7 +32,7 @@ var langByExt = map[string]lang{
 	"py": hash, "sh": hash, "bash": hash, "zsh": hash, "fish": hash, "rb": hash, "toml": hash, "yaml": hash,
 	"yml": hash, "conf": hash, "ini": hash, "nix": hash, "pl": hash, "r": hash, "ex": hash, "exs": hash,
 	"makefile": hash, "dockerfile": hash, "pkgbuild": hash, "cmake": hash, "env": hash, "mod": cLike,
-	"lua": dash, "sql": dash, "hs": dash,
+	"lua": dash, "sql": dash, "hs": dash, "rig": {},
 }
 
 var keywords = func() map[string]bool {

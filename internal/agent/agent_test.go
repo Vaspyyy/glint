@@ -287,6 +287,13 @@ func TestOutlineShowsRefNames(t *testing.T) {
 				"  3 ## Install\n" +
 				"  5 ## For coding agents",
 		},
+		"sample.rig": {
+			"import \"std/mem.rig\"\n\nconst K: i64 = 4:i64\n\nsoa Vec[8] { x: f32 }\n\nfn clamp(%x: i64) -> i64\n  effects [pure]\n{\nentry:\n  ret %x\n}\n\nkernel fn step(%p: ptr) -> void\n  workgroup [64, 1, 1]\n{\nentry:\n  ret\n}\n",
+			"  3 const K: i64 = 4:i64\n" +
+				"  5 soa Vec[8]\n" +
+				"  7 fn clamp(%x: i64) -> i64\n" +
+				"  14 kernel fn step(%p: ptr) -> void",
+		},
 	} {
 		p := filepath.Join(dir, name)
 		write(t, p, c.src)

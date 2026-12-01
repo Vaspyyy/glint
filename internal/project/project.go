@@ -156,6 +156,15 @@ func Detect(dir string, names []string) *Info {
 			detail = "build.sh"
 		}
 		return &Info{Stack: stack, Detail: detail, Glyph: "\ue61e", Color: theme.Blue}
+	case ext[".rig"]:
+		detail := ""
+		switch {
+		case has["Makefile"] || has["makefile"]:
+			detail = "make"
+		case has["build.sh"]:
+			detail = "build.sh"
+		}
+		return &Info{Stack: "Rig", Detail: detail, Glyph: "\uf0e7", Color: theme.Orange}
 	case has["Makefile"] || has["makefile"]:
 		return &Info{Stack: "Make", Glyph: "\ue779", Color: theme.Orange}
 	case has["Dockerfile"] || has["compose.yaml"] || has["docker-compose.yml"]:

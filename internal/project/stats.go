@@ -47,6 +47,7 @@ var langs = map[string]Lang{
 	".lua": {Name: "Lua", Color: theme.Blue}, ".sh": {Name: "Shell", Color: theme.Green},
 	".bash": {Name: "Shell", Color: theme.Green}, ".fish": {Name: "Shell", Color: theme.Green},
 	".swift": {Name: "Swift", Color: theme.Orange}, ".zig": {Name: "Zig", Color: theme.Orange},
+	".rig":  {Name: "Rig", Color: theme.Orange},
 	".dart": {Name: "Dart", Color: theme.Cyan}, ".vue": {Name: "Vue", Color: theme.Green},
 	".svelte": {Name: "Svelte", Color: theme.Orange}, ".html": {Name: "HTML", Color: theme.Orange},
 	".css": {Name: "CSS", Color: theme.Purple}, ".scss": {Name: "SCSS", Color: theme.Pink},
