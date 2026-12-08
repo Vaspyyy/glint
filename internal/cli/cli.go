@@ -30,7 +30,7 @@ import (
 	"github.com/Vaspyyy/prism/report"
 )
 
-const version = "0.13.0"
+const version = "0.14.0"
 
 type options struct {
 	all                         int
@@ -41,6 +41,8 @@ type options struct {
 	reverse                     bool
 	groupDirs                   string
 	onlyDirs, onlyFiles         bool
+	onlyCode                    bool
+	exts                        []string
 	listDirs                    bool
 	ignore                      []string
 	classify, bytes, du, bars   bool
@@ -94,6 +96,8 @@ func newFlagSet(o *options) *flagSet {
 	f.CountVarP(&o.all, "all", "a", "show hidden files (-aa also shows . and ..)")
 	f.BoolVarP(&o.onlyDirs, "only-dirs", "D", false, "list only directories")
 	f.BoolVarP(&o.onlyFiles, "only-files", "f", false, "list only files")
+	f.BoolVar(&o.onlyCode, "code", false, "only source, config and doc files (skip media, binaries and data dumps)")
+	f.StringSliceVarP(&o.exts, "ext", "", nil, "only files with these extensions, e.g. --ext go,rs (repeatable)")
 	f.BoolVarP(&o.listDirs, "directory", "d", false, "list directories themselves, not their contents")
 	f.StringSliceVarP(&o.ignore, "ignore", "I", nil, "hide entries matching a glob (repeatable)")
 	f.BoolVar(&o.gitignore, "gitignore", false, "hide files ignored by git")
@@ -353,7 +357,11 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 	switch {
 	case o.help:
-		printHelp(out, a.flags, a.painter)
+		if a.isTTY {
+			printHelp(out, a.flags, a.painter)
+		} else {
+			printAgentHelp(out, a.flags)
+		}
 		return 0
 	case o.version:
 		fmt.Fprintln(out, "glint", version)
@@ -435,7 +443,8 @@ func (a *app) agent() int {
 	}
 	opt := agent.Options{
 		Budget: o.budget, MaxDepth: o.level, All: o.all > 0, Since: since, SinceRaw: o.since,
-		Changed: o.changed, Commits: o.commits, Outline: o.outline, Ignore: o.ignore, NoGit: o.noGit, Long: o.long,
+		Changed: o.changed, Commits: o.commits, Outline: o.outline, Ignore: o.ignore,
+		OnlyCode: o.onlyCode, Exts: o.exts, NoGit: o.noGit, Long: o.long,
 		NoContext: o.noContext,
 	}
 	w := bufio.NewWriterSize(a.out, 64<<10)
@@ -603,8 +612,32 @@ func (a *app) list(w io.Writer, width int) int {
 		}
 		return repo
 	}
+	extSet := map[string]bool{}
+	for _, x := range o.exts {
+		if x = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(x), ".")); x != "" {
+			extSet[x] = true
+		}
+	}
 	keepRecent := func(e *fsx.Entry) bool { return a.since == 0 || e.ModTime.After(cutoff) }
 	keepChanged := func(e *fsx.Entry) bool { return !o.changed || (!e.Git.Clean() && !e.Git.Ignored()) }
+	keepFileType := func(e *fsx.Entry) bool {
+		if e.IsDir {
+			return true
+		}
+		if len(extSet) > 0 {
+			ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(e.Name), "."))
+			if ext == "" {
+				ext = strings.ToLower(e.Name)
+			}
+			if !extSet[ext] {
+				return false
+			}
+		}
+		if o.onlyCode && !agent.IsCode(e.Name) {
+			return false
+		}
+		return true
+	}
 
 	prepare := func(repo *git.Repo) func([]*fsx.Entry) []*fsx.Entry {
 		return func(es []*fsx.Entry) []*fsx.Entry {
@@ -617,7 +650,7 @@ func (a *app) list(w io.Writer, width int) int {
 					}
 				}
 				// in tree mode directories survive here and get pruned once their subtree is known
-				if !(o.tree && e.IsDir) && (!keepRecent(e) || !keepChanged(e)) {
+				if !(o.tree && e.IsDir) && (!keepRecent(e) || !keepChanged(e) || !keepFileType(e)) {
 					continue
 				}
 				kept = append(kept, e)
@@ -768,8 +801,10 @@ func (a *app) list(w io.Writer, width int) int {
 					resortTree(d, sortKey, o.reverse, o.groupDirs)
 				}
 			}
-			if a.since > 0 || o.changed {
-				d.Children = fsx.Prune(d.Children, func(e *fsx.Entry) bool { return !e.IsDir && keepRecent(e) && keepChanged(e) })
+			if a.since > 0 || o.changed || o.onlyCode || len(extSet) > 0 {
+				d.Children = fsx.Prune(d.Children, func(e *fsx.Entry) bool {
+					return !e.IsDir && keepRecent(e) && keepChanged(e) && keepFileType(e)
+				})
 			}
 			header()
 			rows := render.Flatten(d)

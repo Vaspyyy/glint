@@ -17,6 +17,8 @@ description: Explore directories and codebases token-efficiently with `glint -A`
 | Only shallow levels | `glint -A -L2` |
 | Symbols of one file, with line numbers | `glint -A path/to/file.rs` |
 | Symbols inline in the map | `glint -A --outline <dir>` |
+| Only source, config and doc files (skip media/binaries/data) | `glint -A --code <dir>` |
+| Only specific file extensions | `glint -A --ext go,rs <dir>` |
 | Only uncommitted changes | `glint -A --changed` |
 | Only recently modified files | `glint -A --since 2h` (30m, 3d, 1w, 6mo...) |
 | Last commit per top-level entry | `glint -A -c` |
@@ -33,6 +35,7 @@ Several paths can be passed at once: `glint -A src/ tests/ Cargo.toml`.
 ```
 context: 2 changed symbols vs HEAD, 3 symbols changed on this branch since 6e1c2d0   ← what the marks are based on
 /abs/path — Rust · my-crate · git main 2 uncommitted; HEAD a1b2c3d 3h ago: subject
+commands: just test, build, lint                                         from justfile, Makefile, package.json or Taskfile.yml
 412 files, 3.1M (what git sees: tracked + untracked, excluding ignored)   ← says what the numbers count
 HEAD touched: src/parser/lexer.rs, src/lib.rs                            files of the last commit
 changed: [M] src/lib.rs, [new] notes.md
@@ -78,7 +81,7 @@ hatrick/ (254 files, 53M; C · build.sh; own git repo: main, 2 uncommitted, last
 - Folders are expanded by value: source and docs come before media, data dumps and vendored code, and breadth comes before depth. Open a collapsed one with `glint -A <dir>` rather than raising the budget a lot.
 
 ### Single file: `glint -A path/to/file`
-Prints a header (the path relative to the repo root, lines, size, last commit, git and context marks, modified time, `VENDORED` if applicable), then one line per symbol: line number and signature (`1863 fn toast_label(kind: FrameType) -> Rgba`), plus `[changed]` or `[branch]` when the current work changed it. When the signature doesn't show the symbol's name as is, the name comes first: `187 globSet.match  func (g globSet) match(p string) bool` (a method), `2 outer.inner  def inner():` (nested), `5 init#2  func init()` (second of two). C `#define`s go on one compact line at the end. Very large outlines are capped at 150 symbols. Works for Go, Rust, Python, JS/TS, C/C++, Java/Kotlin/C#, GDScript, shell, Lua, Ruby and Markdown headings. It's regex-based, so treat it as an index, not a parser.
+Prints a header (the path relative to the repo root, lines, size, last commit, git and context marks, modified time, `VENDORED` if applicable), then one line per symbol: line number and signature (`1863 fn toast_label(kind: FrameType) -> Rgba`), plus `[changed]` or `[branch]` when the current work changed it. When the signature doesn't show the symbol's name as is, the name comes first: `187 globSet.match  func (g globSet) match(p string) bool` (a method), `2 outer.inner  def inner():` (nested), `5 init#2  func init()` (second of two). C `#define`s go on one compact line at the end. Very large outlines are capped at 150 symbols. Works for Go, Rust, Python, JS/TS, C/C++, Java/Kotlin/C#, GDScript, shell, Lua, Ruby, Rig (`.rig`) and Markdown headings. It's regex-based, so treat it as an index, not a parser.
 
 ### Refs
 Header path + `:` + a symbol line's name is a ref that seek, recap and crux accept as is: `internal/files/files.go:globSet.match`. Forms: `path`, `path:Name` (qualified: `Repo.Open`, `outer.inner`), `path:12` (a line; `12:5`, `12-40`), `path:Name@rev` (as in a commit), `path:Name#2` (second of two definitions). `--outline` in the map uses the same names (`Name:line`).
@@ -99,12 +102,14 @@ since 2026-11-14 21:23 (3d ago): +54G in total (1019G → 1.0T); changes of 540M
 - `--since 3d` compares with the newest snapshot at least 3 days old; without it, with the last run. The first run of a folder only saves (`disk snapshot saved`). `-I` neither compares nor saves.
 
 ### Filters
+- `--code`: only source, config and doc files (drops media, binaries, and data dumps; empty folders pruned).
+- `--ext go,rs`: only files with those extensions (comma-separated or repeatable; leading `.` optional).
 - `--changed`: only uncommitted files. In a folder of repos it lists only the dirty repos, each followed by its changed file paths. Outside any git repo it refuses rather than guessing.
 - `--since 2h`: only files modified in that window. Folders without matches are dropped. (With `-M` it picks the disk snapshot to compare with instead.)
 
 ## Tips
 
-- One `glint -A` usually replaces `ls`, `tree`, `find`, `git status`, `git show --stat HEAD` and a `wc -l` sweep at the start of a task.
+- One `glint -A` usually replaces `ls`, `tree`, `find`, `git status`, `git show --stat HEAD`, reading `Makefile`/`package.json` scripts, and a `wc -l` sweep at the start of a task. Follow the `next:` lines at the bottom when drilling down.
 - After editing, `glint -A --changed` is a quick check of what you touched.
-- For an exact listing of one folder use `glint -A -l <dir>`: mode, exact bytes and timestamps, like `ls -l`, plus line counts. glint reads everything below the folder, so it takes 10–200 ms instead of `ls`'s 3 ms.
-- A bare `glint [paths]` with piped stdout (as in your tool calls) switches to agent mode by itself, so `-A` is optional there. Any other flag disables that, so keep `-A` when combining flags. `GLINT_PLAIN=1` gives the plain `ls`-style name list.
+- For an exact listing of one folder use `glint -A -l <dir>`: mode, exact bytes and timestamps, like `ls -l`, plus line counts.
+- A bare `glint [paths]` with piped stdout (as in your tool calls) switches to agent mode by itself, so `-A` is optional there. Any other flag disables that, so keep `-A` when combining flags. `GLINT_PLAIN=1` gives the plain `ls`-style name list. Piped `glint --help` prints a compact agent quick reference.

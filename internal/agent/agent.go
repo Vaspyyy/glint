@@ -9,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"regexp"
@@ -40,6 +41,8 @@ type Options struct {
 	Commits  bool          // last commit for top-level entries
 	Outline  bool          // symbol list under each shown source file
 	Ignore   []string      // name globs to drop
+	OnlyCode bool          // only source, config and doc files
+	Exts     []string      // only files matching these extensions (lowercase, without leading dot)
 	NoGit    bool
 	Long     bool // mode and age on every line
 	Heat     bool // single file with --json: count the commits touching it
@@ -479,6 +482,11 @@ func build(s *scan, opt Options) (*node, int) {
 		rootSlash += "/"
 	}
 	cutoff := time.Now().Add(-opt.Since)
+	extSet := makeExtSet(opt.Exts)
+	filtered := opt.Since > 0 || opt.Changed || opt.OnlyCode || len(extSet) > 0
+	if opt.OnlyCode {
+		initExtMaps()
+	}
 	total := 0
 	for i := range items {
 		it := &items[i]
@@ -515,6 +523,15 @@ func build(s *scan, opt Options) (*node, int) {
 		}
 		if len(opt.Ignore) > 0 && ignoredRelByGlob(rel, opt.Ignore) {
 			continue
+		}
+		if !it.isDir && (opt.OnlyCode || len(extSet) > 0) {
+			k := extKey(rel[strings.LastIndexByte(rel, '/')+1:])
+			if len(extSet) > 0 && !extSet[k] {
+				continue
+			}
+			if opt.OnlyCode && !codeExts[k] {
+				continue
+			}
 		}
 		total++
 		cur := root
@@ -572,7 +589,7 @@ func build(s *scan, opt Options) (*node, int) {
 	}
 	// every real top-level entry gets a line, even if nothing inside it was
 	// listed: an agent must never conclude that an existing folder is absent
-	if opt.Since == 0 && !opt.Changed {
+	if !filtered {
 		ents, _ := os.ReadDir(s.rootAbs)
 		for _, e := range ents {
 			name := e.Name()
@@ -633,7 +650,7 @@ func build(s *scan, opt Options) (*node, int) {
 		}
 	}
 	aggregate(root, s)
-	if opt.Since > 0 || opt.Changed {
+	if filtered {
 		root.kids = pruneEmpty(root.kids)
 	}
 	markVendored(root, false)
@@ -908,6 +925,26 @@ func initExtMaps() {
 			sourceExts[e] = true
 		}
 	})
+}
+
+// IsCode reports whether name is a source, config, or doc file (matching --code).
+func IsCode(name string) bool {
+	initExtMaps()
+	return codeExts[extKey(name)]
+}
+
+func makeExtSet(exts []string) map[string]bool {
+	if len(exts) == 0 {
+		return nil
+	}
+	m := make(map[string]bool, len(exts))
+	for _, e := range exts {
+		e = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(e), "."))
+		if e != "" {
+			m[e] = true
+		}
+	}
+	return m
 }
 
 // value is how much an agent gains from seeing a directory's contents:
@@ -1769,7 +1806,7 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 	if s.repo == nil {
 		opened = openRepos(root, opt)
 	}
-	if opt.Since == 0 && !opt.Changed {
+	if opt.Since == 0 && !opt.Changed && !opt.OnlyCode && len(opt.Exts) == 0 {
 		addEmptyDirs(root, opt)
 	}
 	if opt.Commits && s.repo != nil {
@@ -1844,6 +1881,13 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 		if about := readmeSummary(s.rootAbs); about != "" {
 			fmt.Fprintln(w, "about: "+about)
 		}
+		topNames := make([]string, len(root.kids))
+		for i, k := range root.kids {
+			topNames[i] = k.name
+		}
+		if cmds := project.Commands(s.rootAbs, topNames); cmds != "" {
+			fmt.Fprintln(w, "commands: "+cmds)
+		}
 	}
 	if s.note != "" {
 		fmt.Fprintln(w, "note: "+s.note)
@@ -1876,6 +1920,20 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 				}
 			}
 			sum += fmt.Sprintf(": %d of the %d git repos below have changes", dirty, len(s.repos))
+		}
+	}
+	if opt.OnlyCode {
+		sum += "; code files only"
+	}
+	if len(opt.Exts) > 0 {
+		clean := make([]string, 0, len(opt.Exts))
+		for _, e := range opt.Exts {
+			if e = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(e), ".")); e != "" {
+				clean = append(clean, e)
+			}
+		}
+		if len(clean) > 0 {
+			sum += "; ext: " + strings.Join(clean, ",")
 		}
 	}
 	if opt.sameAge != "" {
@@ -1972,8 +2030,15 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 		before, _ := printed()
 		dry := &lineWriter{w: io.Discard}
 		lines := lw.lines
-		if render(dry, root, 0, opt) > 0 {
+		dryCollapsed := render(dry, root, 0, opt)
+		if dryCollapsed > 0 {
 			lines += footerLines
+		}
+		if n := len(nextSuggestions(dir, root, s, opt, dryCollapsed)); n > 0 {
+			lines += n
+			if dryCollapsed == 0 {
+				lines++
+			}
 		}
 		lines += dry.lines - symbolLines(root, opt.PerDir)
 		if after, skipped := printed(); after > before || skipped {
@@ -1991,6 +2056,148 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 	if collapsed > 0 { // footerLines
 		fmt.Fprintf(w, "\n%d dirs not expanded (budget %d lines; the top level is always listed in full); `glint -A <dir>` opens one.\n", collapsed, opt.Budget)
 	}
+	if nexts := nextSuggestions(dir, root, s, opt, collapsed); len(nexts) > 0 {
+		if collapsed == 0 {
+			fmt.Fprintln(w)
+		}
+		maxCmd := 0
+		for _, nx := range nexts {
+			if len(nx.cmd) > maxCmd {
+				maxCmd = len(nx.cmd)
+			}
+		}
+		for _, nx := range nexts {
+			pad := max(3, maxCmd-len(nx.cmd)+3)
+			fmt.Fprintf(w, "next: %s%s%s\n", nx.cmd, strings.Repeat(" ", pad), nx.why)
+		}
+	}
+}
+
+type nextHint struct {
+	cmd string
+	why string
+}
+
+var hasRecapOnce = sync.OnceValue(func() bool {
+	_, err := exec.LookPath("recap")
+	return err == nil
+})
+
+// nextSuggestions picks up to 3 concrete, runnable follow-up commands for an
+// agent based purely on what the map itself shows (independent of context
+// marks so --no-context stays identical outside marks).
+func nextSuggestions(dirArg string, root *node, s *scan, opt Options, collapsed int) []nextHint {
+	var out []nextHint
+	// 1. Highest-value collapsed folder worth opening next.
+	if collapsed > 0 {
+		var best *node
+		bestVal := -1.0
+		var walk func(*node)
+		walk = func(n *node) {
+			kids, _ := shown(n, opt.PerDir)
+			for _, k := range kids {
+				if !k.dir || k.skipped {
+					continue
+				}
+				if k.expanded {
+					walk(k)
+					continue
+				}
+				if openable(k) && k.files > 0 && !k.vendored {
+					v := value(k)
+					if v >= 1 && (best == nil || v > bestVal || (v == bestVal && k.files > best.files)) {
+						best, bestVal = k, v
+					}
+				}
+			}
+		}
+		walk(root)
+		if best != nil {
+			unit := "files"
+			if best.files == 1 {
+				unit = "file"
+			}
+			out = append(out, nextHint{
+				cmd: "glint -A " + shellTarget(dirArg, best.rel+"/"),
+				why: fmt.Sprintf("open collapsed folder (%s %s)", count(best.files), unit),
+			})
+		}
+	}
+	// 2. Uncommitted changes in the repo.
+	if s.repo != nil && len(s.changes) > 0 && !opt.Changed {
+		unit := "files"
+		if len(s.changes) == 1 {
+			unit = "file"
+		}
+		cmd := "glint -A --changed"
+		if dirArg != "." && dirArg != "" {
+			cmd += " " + shellQuote(dirArg)
+		} else if hasRecapOnce() {
+			cmd = "recap"
+		}
+		out = append(out, nextHint{
+			cmd: cmd,
+			why: fmt.Sprintf("inspect %d uncommitted %s", len(s.changes), unit),
+		})
+	}
+	// 3. Largest visible source file worth outlining when --outline wasn't passed.
+	if !opt.Outline {
+		initExtMaps()
+		var big *node
+		var walk func(*node)
+		walk = func(n *node) {
+			kids, _ := shown(n, opt.PerDir)
+			for _, k := range kids {
+				if k.vendored || k.skipped {
+					continue
+				}
+				if k.dir {
+					if k.expanded {
+						walk(k)
+					}
+					continue
+				}
+				if k.series == nil && k.target == "" && k.lines >= 250 && sourceExts[extKey(k.name)] && !generatedName(k.name) && HasOutline(k.name) {
+					if big == nil || k.lines > big.lines {
+						big = k
+					}
+				}
+			}
+		}
+		walk(root)
+		if big != nil {
+			out = append(out, nextHint{
+				cmd: "glint -A " + shellTarget(dirArg, big.rel),
+				why: fmt.Sprintf("outline largest file (%dL)", big.lines),
+			})
+		}
+	}
+	return out
+}
+
+func shellTarget(dirArg, rel string) string {
+	if dirArg == "" || dirArg == "." {
+		return shellQuote(rel)
+	}
+	joined := filepath.ToSlash(filepath.Join(dirArg, rel))
+	if strings.HasSuffix(rel, "/") && !strings.HasSuffix(joined, "/") {
+		joined += "/"
+	}
+	return shellQuote(joined)
+}
+
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-' || c == '+') {
+			return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+		}
+	}
+	return s
 }
 
 var (

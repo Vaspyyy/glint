@@ -685,11 +685,15 @@ func TestContextWorkspaceFooter(t *testing.T) {
 	if !strings.HasPrefix(on, "context: new: 1 changed file\n") || strings.Count(on, "↳ ") != strings.Count(off, "↳ ")-1 {
 		t.Fatalf("want the context: line in place of a glance:\non:\n%s\noff:\n%s", on, off)
 	}
-	footer := func(out string) string {
-		lines := strings.Split(strings.TrimSpace(out), "\n")
-		return lines[len(lines)-1]
+	collapsedNote := func(out string) string {
+		for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
+			if strings.Contains(l, "dirs not expanded") {
+				return l
+			}
+		}
+		return ""
 	}
-	if footer(on) != footer(off) || !strings.HasPrefix(footer(off), "3 dirs not expanded ") {
+	if collapsedNote(on) != collapsedNote(off) || !strings.HasPrefix(collapsedNote(off), "3 dirs not expanded ") {
 		t.Errorf("want the same note with and without context, counting o1, o2 and o3:\non:\n%s\noff:\n%s", on, off)
 	}
 }

@@ -16,7 +16,7 @@ var helpGroups = []struct {
 }{
 	{"Views", []string{"long", "oneline", "tree", "level", "interactive", "projects", "map", "thumbs", "card", "watch", "json", "width"}},
 	{"For agents", []string{"agent", "budget", "outline", "no-context"}},
-	{"Filtering", []string{"all", "only-dirs", "only-files", "directory", "ignore", "gitignore", "changed", "since"}},
+	{"Filtering", []string{"all", "only-dirs", "only-files", "code", "ext", "directory", "ignore", "gitignore", "changed", "since"}},
 	{"Sorting", []string{"sort", "sort-time", "sort-size", "sort-ext", "reverse", "group-dirs"}},
 	{"Details", []string{"peek", "git", "commits", "heat", "no-git", "du", "bars", "bytes", "time-style", "octal", "inode", "links", "group", "no-owner", "no-header", "no-summary"}},
 	{"Appearance", []string{"icons", "color", "theme", "classify", "hyperlink"}},
@@ -82,4 +82,43 @@ func printHelp(w io.Writer, flags *flagSet, p *theme.Painter) {
 	fmt.Fprintf(w, "\n  %s\n    %s  %s\n    %s      %s\n\n", head.Render("ENVIRONMENT"),
 		long.Render("GLINT_OPTS"), faint.Render("extra default flags, e.g. GLINT_OPTS=\"--theme nord -F\""),
 		long.Render("config"), faint.Render(config.Path()+"  (glint --init config)"))
+}
+
+// printAgentHelp prints a compact, plain-text, agent-oriented reference when
+// stdout is piped (so AI agents without a skill file immediately discover -A).
+func printAgentHelp(w io.Writer, flags *flagSet) {
+	fmt.Fprintf(w, "glint v%s — budgeted codebase map & directory explorer (auto-switches to -A when piped)\n\n", version)
+	fmt.Fprintln(w, "AGENT QUICK REFERENCE (replaces ls, tree, find, git status, wc -l):")
+	for _, ex := range [][2]string{
+		{"glint -A [dir]", "budgeted repo map: stack, git, commands, line counts"},
+		{"glint -A <file>", "symbol outline (funcs, types, methods) with line numbers"},
+		{"glint -A --outline [dir]", "repo map with inline symbol outlines"},
+		{"glint -A --code [dir]", "source, config and doc files only (skip media/binaries)"},
+		{"glint -A --ext go,rs [dir]", "filter to specific file extensions"},
+		{"glint -A --changed", "only uncommitted git changes"},
+		{"glint -A --since 2h", "only files modified within duration (30m, 2h, 3d, 1w)"},
+		{"glint -A -M [dir]", "disk usage breakdown + what grew since last run"},
+		{"glint -A -l [dir]", "exact ls -l listing (mode, bytes, mtime) + line counts"},
+		{"glint -A --json <file>", "structured prism/1 JSON envelope with symbol refs"},
+	} {
+		fmt.Fprintf(w, "  %-28s %s\n", ex[0], ex[1])
+	}
+	fmt.Fprintln(w, "\nFLAGS:")
+	for _, g := range helpGroups {
+		fmt.Fprintf(w, "  %s:\n", g.title)
+		for _, name := range g.flags {
+			f := flags.Lookup(name)
+			if f == nil {
+				continue
+			}
+			spec := "--" + f.Name
+			if f.Shorthand != "" {
+				spec = "-" + f.Shorthand + ", " + spec
+			}
+			if t := f.Value.Type(); t != "bool" && t != "count" {
+				spec += " " + strings.TrimSuffix(t, "Slice")
+			}
+			fmt.Fprintf(w, "    %-26s %s\n", spec, f.Usage)
+		}
+	}
 }
