@@ -1,13 +1,13 @@
 package tui
 
 import (
-	"archive/tar"
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
 	"fmt"
 	"io"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/Vaspyyy/glint/internal/fsx"
@@ -20,8 +20,14 @@ import (
 	"github.com/Vaspyyy/glint/internal/theme"
 )
 
-// preview builds the right-hand pane for e, w×h cells.
+// preview builds the right-hand pane lines for e, w×h cells.
 func (m *model) preview(e *fsx.Entry, w, h int) []string {
+	return m.previewPane(e, w, h).lines
+}
+
+// previewPane builds the right-hand pane for e, w×h cells, including an
+// optional kitty graphics placement when the terminal supports it.
+func (m *model) previewPane(e *fsx.Entry, w, h int) previewData {
 	p, r := m.p, m.r
 	faint := p.Fg(theme.Faint)
 	lines := []string{r.Name(e, true)}
@@ -37,16 +43,17 @@ func (m *model) preview(e *fsx.Entry, w, h int) []string {
 		line2 += faint.Render(" · ") + r.PeekText(pk)
 	}
 	lines = append(lines, line2, faint.Render(strings.Repeat("─", w)))
-	body := h - len(lines)
+	headerRows := len(lines)
+	body := h - headerRows
 
-	add := func(ls []string) []string {
+	add := func(ls []string) previewData {
 		for _, l := range ls {
 			if len(lines) >= h {
 				break
 			}
 			lines = append(lines, textw.Truncate(l, w))
 		}
-		return lines
+		return previewData{lines: lines}
 	}
 
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(e.Name), "."))
@@ -56,8 +63,16 @@ func (m *model) preview(e *fsx.Entry, w, h int) []string {
 	case e.IsDir:
 		return add(m.dirPreview(e, w, body))
 	case !e.Mode.IsRegular() && !e.IsLink, e.IsLink && !regfile.Is(e.Path):
-		return lines // a pipe or a device, also behind a link, whatever it's called: nothing to read
+		return previewData{lines: lines} // a pipe or a device, also behind a link, whatever it's called: nothing to read
 	case img.Supported(ext):
+		if m.hasKitty && body > 1 {
+			if pngPath, tw, th, err := img.ThumbFile(e.Path, max(w*12, body*24)); err == nil && pngPath != "" {
+				c, rr := img.CellsForDims(tw, th, w, body, img.CellAspect())
+				if seq := img.KittyFile(pngPath, c, rr); seq != "" {
+					return previewData{lines: lines, kittySeq: seq, kittyRow: headerRows}
+				}
+			}
+		}
 		im, err := img.Thumb(e.Path, max(w, h*2))
 		if err != nil {
 			return add([]string{p.Fg(theme.Red).Render(err.Error())})
@@ -68,7 +83,7 @@ func (m *model) preview(e *fsx.Entry, w, h int) []string {
 	case ext == "tar" || ext == "tgz" || strings.HasSuffix(strings.ToLower(e.Name), ".tar.gz"):
 		return add(tarList(e.Path, ext != "tar", body))
 	case !e.Mode.IsRegular():
-		return lines
+		return previewData{lines: lines}
 	}
 	return add(m.textPreview(e, ext, w, body))
 }
@@ -107,12 +122,20 @@ func (m *model) textPreview(e *fsx.Entry, ext string, w, h int) []string {
 	if bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
 		return hexdump(m.p, data, h)
 	}
-	raw := strings.Split(strings.ReplaceAll(string(data), "\t", "    "), "\n")
-	if len(raw) > h {
-		raw = raw[:h]
-	}
-	for i := range raw {
-		raw[i] = strings.TrimRight(raw[i], "\r")
+	// Extract only the first h lines instead of splitting the entire 256 KiB buffer.
+	raw := make([]string, 0, max(1, h))
+	rem := string(data)
+	for len(raw) < h {
+		line, rest, found := strings.Cut(rem, "\n")
+		line = strings.TrimRight(line, "\r")
+		if strings.ContainsRune(line, '\t') {
+			line = strings.ReplaceAll(line, "\t", "    ")
+		}
+		raw = append(raw, line)
+		if !found {
+			break
+		}
+		rem = rest
 	}
 	var styled []string
 	key := ext
@@ -201,16 +224,123 @@ func tarList(path string, gz bool, h int) []string {
 		if err != nil {
 			return []string{err.Error()}
 		}
+		defer zr.Close()
 		rd = zr
 	}
-	tr := tar.NewReader(rd)
+	var hdr [512]byte
 	var out []string
+	var nextName string
 	for len(out) < h {
-		hd, err := tr.Next()
-		if err != nil {
+		if _, err := io.ReadFull(rd, hdr[:]); err != nil {
 			break
 		}
-		out = append(out, fmt.Sprintf("%8s  %s", humanBytes(hd.Size), hd.Name))
+		allZero := true
+		for _, b := range hdr {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			break
+		}
+		size, ok := parseTarSize(hdr[124:136])
+		if !ok || size < 0 {
+			break
+		}
+		typeflag := hdr[156]
+		pad := (size + 511) &^ 511
+		if typeflag == 'L' && size > 0 && size <= 64<<10 { // GNU longname
+			buf := make([]byte, size)
+			if _, err := io.ReadFull(rd, buf); err != nil {
+				break
+			}
+			nextName = strings.TrimRight(string(buf), "\x00")
+			if rem := pad - size; rem > 0 {
+				if _, err := io.CopyN(io.Discard, rd, rem); err != nil {
+					break
+				}
+			}
+			continue
+		}
+		if typeflag == 'x' || typeflag == 'g' { // PAX extended header
+			if typeflag == 'x' && size > 0 && size <= 64<<10 {
+				buf := make([]byte, size)
+				if _, err := io.ReadFull(rd, buf); err != nil {
+					break
+				}
+				if p := parsePAXPath(buf); p != "" {
+					nextName = p
+				}
+				if rem := pad - size; rem > 0 {
+					if _, err := io.CopyN(io.Discard, rd, rem); err != nil {
+						break
+					}
+				}
+				continue
+			}
+			if _, err := io.CopyN(io.Discard, rd, pad); err != nil {
+				break
+			}
+			continue
+		}
+		name := nextName
+		nextName = ""
+		if name == "" {
+			name = cstring(hdr[0:100])
+			if prefix := cstring(hdr[345:500]); prefix != "" {
+				name = prefix + "/" + name
+			}
+		}
+		out = append(out, fmt.Sprintf("%8s  %s", humanBytes(size), name))
+		if pad > 0 {
+			if _, err := io.CopyN(io.Discard, rd, pad); err != nil {
+				break
+			}
+		}
 	}
 	return out
+}
+
+func cstring(b []byte) string {
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	return string(b)
+}
+
+func parseTarSize(b []byte) (int64, bool) {
+	if len(b) > 0 && b[0]&0x80 != 0 { // GNU base-256
+		var n int64
+		for _, c := range b[1:] {
+			n = (n << 8) | int64(c)
+		}
+		return n, true
+	}
+	s := strings.Trim(cstring(b), " \x00")
+	if s == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(s, 8, 64)
+	return n, err == nil
+}
+
+func parsePAXPath(b []byte) string {
+	for len(b) > 0 {
+		sp := bytes.IndexByte(b, ' ')
+		if sp <= 0 {
+			break
+		}
+		n, err := strconv.Atoi(string(b[:sp]))
+		if err != nil || n <= sp+1 || n > len(b) {
+			break
+		}
+		rec := string(b[sp+1 : n])
+		rec = strings.TrimSuffix(rec, "\n")
+		if p, ok := strings.CutPrefix(rec, "path="); ok {
+			return p
+		}
+		b = b[n:]
+	}
+	return ""
 }

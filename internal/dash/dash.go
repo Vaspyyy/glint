@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -61,7 +62,8 @@ func Scan(dir string, hidden bool) ([]*Row, error) {
 		rows = append(rows, &Row{Name: e.Name(), Abs: filepath.Join(dir, e.Name())})
 	}
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 12)
+	// Bound concurrency to GOMAXPROCS so nested repos don't thrash the scheduler.
+	sem := make(chan struct{}, min(runtime.GOMAXPROCS(0), 12))
 	for _, r := range rows {
 		wg.Add(1)
 		go func() {
@@ -82,17 +84,45 @@ func fill(r *Row) {
 	if r.Info != nil && r.Info.Stack == "git repo" {
 		r.Info = nil // the state column already says it's a repo
 	}
-	if _, err := os.Lstat(filepath.Join(r.Abs, ".git")); err == nil {
+	hasGit := false
+	for _, n := range names {
+		if n == ".git" {
+			hasGit = true
+			break
+		}
+	}
+	if hasGit {
 		if repo, err := git.Open(r.Abs); err == nil && repo != nil && repo.Root == r.Abs {
 			r.Repo = repo
 			r.Changes = len(repo.Changes(r.Abs))
-			r.Last = repo.LastCommit()
-			r.Weekly = repo.Weekly(Weeks)
-			sizeOf(r, repo.TrackedFiles(r.Abs))
+			// Run DashActivity (1 git log for BOTH Last + Weekly) concurrently
+			// with reading .git/index directly in Go (0 git ls-files, ~0 lstats!).
+			var actWG sync.WaitGroup
+			actWG.Add(1)
+			go func() {
+				defer actWG.Done()
+				r.Last, r.Weekly = repo.DashActivity(Weeks)
+			}()
+			if entries, ok := repo.TrackedEntries(r.Abs); ok {
+				for i := range entries {
+					e := &entries[i]
+					if e.IsDir {
+						continue
+					}
+					r.Files++
+					r.Size += e.Size
+					if e.Mtime.After(r.Newest) {
+						r.Newest = e.Mtime
+					}
+				}
+			} else {
+				sizeOfSeq(r, repo.TrackedFiles(r.Abs))
+			}
+			actWG.Wait()
 			return
 		}
 	}
-	var files []string
+	// Non-git folder: walk once and read info from DirEntry directly (no 2nd lstat!).
 	deadline := time.Now().Add(time.Second)
 	filepath.WalkDir(r.Abs, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -104,29 +134,27 @@ func fill(r *Row) {
 			}
 			return nil
 		}
-		if len(files) > 50_000 || time.Now().After(deadline) {
+		if r.Files >= 50_000 || time.Now().After(deadline) {
 			return filepath.SkipAll
 		}
-		files = append(files, p)
+		if info, err := d.Info(); err == nil && !info.IsDir() {
+			r.Files++
+			r.Size += info.Size()
+			if mt := info.ModTime(); mt.After(r.Newest) {
+				r.Newest = mt
+			}
+		}
 		return nil
 	})
-	sizeOf(r, files)
 }
 
-func sizeOf(r *Row, files []string) {
-	sizes := make([]int64, len(files))
-	mtimes := make([]time.Time, len(files))
-	fsx.Parallel(len(files), func(i int) {
-		if info, err := os.Lstat(files[i]); err == nil && !info.IsDir() {
-			sizes[i], mtimes[i] = info.Size(), info.ModTime()
-		}
-	})
-	for i := range files {
-		if !mtimes[i].IsZero() {
+func sizeOfSeq(r *Row, files []string) {
+	for _, p := range files {
+		if info, err := os.Lstat(p); err == nil && !info.IsDir() {
 			r.Files++
-			r.Size += sizes[i]
-			if mtimes[i].After(r.Newest) {
-				r.Newest = mtimes[i]
+			r.Size += info.Size()
+			if mt := info.ModTime(); mt.After(r.Newest) {
+				r.Newest = mt
 			}
 		}
 	}

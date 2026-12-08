@@ -10,8 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 
-	"github.com/BurntSushi/toml"
-
 	"github.com/Vaspyyy/glint/internal/regfile"
 	"github.com/Vaspyyy/glint/internal/theme"
 )
@@ -47,9 +45,9 @@ func Load(path string, named bool, flags Setter) error {
 	if os.IsNotExist(err) {
 		return nil
 	}
-	raw := map[string]any{}
+	var raw map[string]any
 	if err == nil {
-		_, err = toml.Decode(string(data), &raw)
+		raw, err = parseTOML(string(data))
 	}
 	if err != nil {
 		return fmt.Errorf("%s: %w", path, err)
@@ -113,10 +111,10 @@ func loadThemes(themes map[string]any) error {
 
 const Sample = `# glint config — every key is a long flag name (see glint --help)
 
-# theme = "tokyonight"      # catppuccin, tokyonight, gruvbox, nord, wal, or your own below
+# theme = "tokyonight"      # catppuccin, tokyonight, gruvbox, nord, terminal, wal, or your own below
 # icons = "always"
 # classify = true
-# hyperlink = "open"        # names are links; "copy": a click copies the file (glint --init copy)
+# hyperlink = "auto"        # off, open, copy, auto (copy in Lumen, off elsewhere)
 # peek = true
 # group-dirs = "first"
 # time-style = "relative"

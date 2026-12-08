@@ -2,7 +2,6 @@ package render
 
 import (
 	"fmt"
-	"image"
 	"io"
 	"math"
 	"strconv"
@@ -354,88 +353,128 @@ const (
 )
 
 // Thumbs draws a grid of image thumbnails (or big icons for other files).
+// Rows are prepared in parallel and streamed out so large photo folders never
+// hold hundreds of decoded bitmaps in RAM. In kitty mode, cached PNG paths are
+// sent directly via t=f (zero decode/encode in Go) wrapped in synchronized
+// output (CSI ? 2026 h/l) to avoid cursor-jump flicker.
 func (r *Renderer) Thumbs(w io.Writer, es []*fsx.Entry, kitty bool) {
 	if len(es) == 0 {
 		return
 	}
-	imgs := make([]image.Image, len(es))
-	fsx.ParallelMin(len(es), 2, func(i int) {
-		e := es[i]
-		if !e.IsDir && !e.Broken && img.Supported(extOf(e.Name)) {
-			if m, err := img.Thumb(e.Path, 64); err == nil {
-				imgs[i] = m
-			}
-		}
-	})
-
 	const gap = 2
 	cols := max(1, (r.cfg.Width+gap)/(tileW+gap))
+	aspect := img.CellAspect()
+	blankTile := make([]string, tileRows)
+	for l := range blankTile {
+		blankTile[l] = spaces(tileW)
+	}
+	gapStr := spaces(gap)
+
+	type thumbSlot struct {
+		kittySeq string
+		c, rr    int
+		blocks   []string
+		ok       bool
+	}
+
 	f := &flusher{w: w}
 	for start := 0; start < len(es); start += cols {
 		end := min(start+cols, len(es))
 		row := es[start:end]
+		slots := make([]thumbSlot, len(row))
+
+		fsx.ParallelMin(len(row), 2, func(i int) {
+			e := row[i]
+			if e.IsDir || e.Broken || !img.Supported(extOf(e.Name)) {
+				return
+			}
+			if kitty {
+				if pngPath, tw, th, err := img.ThumbFile(e.Path, 64); err == nil && pngPath != "" {
+					c, rr := img.CellsForDims(tw, th, tileW, tileRows, aspect)
+					if seq := img.KittyFile(pngPath, c, rr); seq != "" {
+						slots[i] = thumbSlot{kittySeq: seq, c: c, rr: rr, ok: true}
+						return
+					}
+				}
+				if m, err := img.Thumb(e.Path, 64); err == nil {
+					c, rr := img.CellsFor(m, tileW, tileRows)
+					if seq := img.Kitty(m, c, rr); seq != "" {
+						slots[i] = thumbSlot{kittySeq: seq, c: c, rr: rr, ok: true}
+					}
+				}
+				return
+			}
+			if m, err := img.Thumb(e.Path, 64); err == nil {
+				slots[i] = thumbSlot{blocks: img.HalfBlocks(m, tileW, tileRows), ok: true}
+			}
+		})
+
 		tiles := make([][]string, len(row))
+		anyKitty := false
 		for i, e := range row {
-			if m := imgs[start+i]; m != nil && !kitty {
-				lines := img.HalfBlocks(m, tileW, tileRows)
-				pad := (tileRows - len(lines)) / 2
+			sl := slots[i]
+			switch {
+			case !sl.ok:
+				tiles[i] = r.iconTile(e)
+			case kitty:
+				tiles[i] = blankTile
+				anyKitty = true
+			default:
+				pad := (tileRows - len(sl.blocks)) / 2
 				t := make([]string, tileRows)
 				for l := range t {
-					if l-pad >= 0 && l-pad < len(lines) {
-						t[l] = center(lines[l-pad], tileW)
+					if l-pad >= 0 && l-pad < len(sl.blocks) {
+						t[l] = center(sl.blocks[l-pad], tileW)
 					} else {
 						t[l] = spaces(tileW)
 					}
 				}
 				tiles[i] = t
-			} else if imgs[start+i] == nil {
-				tiles[i] = r.iconTile(e)
-			} else {
-				tiles[i] = make([]string, tileRows)
-				for l := range tiles[i] {
-					tiles[i][l] = spaces(tileW)
-				}
 			}
+		}
+
+		if anyKitty {
+			f.WriteString("\x1b[?2026h")
 		}
 		for l := range tileRows {
 			for i := range row {
 				f.WriteString(tiles[i][l])
 				if i < len(row)-1 {
-					f.WriteString(spaces(gap))
+					f.WriteString(gapStr)
 				}
 			}
 			f.line()
 		}
-		if kitty {
+		if anyKitty {
 			// jump back up and drop each image into its reserved tile
 			f.WriteString(cursor('A', tileRows))
 			for i := range row {
-				if m := imgs[start+i]; m != nil {
-					c, rr := img.CellsFor(m, tileW, tileRows)
-					col := i*(tileW+gap) + (tileW-c)/2
-					down := (tileRows - rr) / 2
-					f.WriteString("\r" + cursor('C', col) + cursor('B', down) + img.Kitty(m, c, rr) + cursor('A', down))
+				sl := slots[i]
+				if sl.ok && sl.kittySeq != "" {
+					col := i*(tileW+gap) + (tileW-sl.c)/2
+					down := (tileRows - sl.rr) / 2
+					f.WriteString("\r" + cursor('C', col) + cursor('B', down) + sl.kittySeq + cursor('A', down))
 				}
 			}
 			f.WriteString("\r" + cursor('B', tileRows))
+			f.WriteString("\x1b[?2026l")
 		}
 		for i, e := range row {
 			ic, kind := Lookup(e)
-			label := e.Name
-			name := textw.Truncate(label, tileW-2)
+			name := textw.Truncate(e.Name, tileW-2)
 			s := r.nameStyle(e, kind).Render(name)
 			if r.cfg.Icons {
 				s = r.fg[ic.Color].Render(ic.Glyph) + " " + s
 			}
 			f.WriteString(center(s, tileW))
 			if i < len(row)-1 {
-				f.WriteString(spaces(gap))
+				f.WriteString(gapStr)
 			}
 		}
 		f.line()
 		f.line()
+		f.flush()
 	}
-	f.flush()
 }
 
 func extOf(name string) string {

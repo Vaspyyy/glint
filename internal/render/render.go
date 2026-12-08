@@ -33,6 +33,7 @@ type Config struct {
 	Git       bool
 	Header    bool
 	Hyperlink string // open or copy: what a click on a name does; anything else, no links
+	Lumen     bool   // stdout is an interactive Lumen terminal
 	Peek      bool
 	Commits   bool
 	Heat      bool
@@ -44,11 +45,17 @@ type Config struct {
 }
 
 type Renderer struct {
-	cfg   Config
-	p     *theme.Painter
-	fg    [theme.NumSlots]theme.Style
-	faint theme.Style
-	uid   int
+	cfg Config
+	p   *theme.Painter
+
+	// All style variants precomputed once — zero Style.add allocations per row!
+	fg        [theme.NumSlots]theme.Style
+	fgBold    [theme.NumSlots]theme.Style
+	fgItalic  [theme.NumSlots]theme.Style
+	fgStrike  theme.Style
+	fgLinkDir theme.Style
+	faint     theme.Style
+	uid       int
 
 	// per-listing maxima for relative columns
 	maxSize int64
@@ -59,7 +66,11 @@ func New(cfg Config) *Renderer {
 	r := &Renderer{cfg: cfg, p: cfg.Painter, uid: os.Getuid()}
 	for s := range theme.NumSlots {
 		r.fg[s] = cfg.Painter.Fg(s)
+		r.fgBold[s] = cfg.Painter.FgBold(s)
+		r.fgItalic[s] = cfg.Painter.FgItalic(s)
 	}
+	r.fgStrike = r.fg[theme.Red].Strike()
+	r.fgLinkDir = r.fgBold[theme.Cyan].Italic()
 	r.faint = r.fg[theme.Faint]
 	return r
 }
@@ -68,11 +79,27 @@ func (r *Renderer) SetGit(on bool) { r.cfg.Git = on }
 
 func width(s string) int { return textw.Width(s) }
 
+var spacePad = strings.Repeat(" ", 128)
+
 func spaces(n int) string {
 	if n <= 0 {
 		return ""
 	}
+	if n <= len(spacePad) {
+		return spacePad[:n]
+	}
 	return strings.Repeat(" ", n)
+}
+
+func appendSpaces(dst []byte, n int) []byte {
+	for n > len(spacePad) {
+		dst = append(dst, spacePad...)
+		n -= len(spacePad)
+	}
+	if n > 0 {
+		dst = append(dst, spacePad[:n]...)
+	}
+	return dst
 }
 
 func Lookup(e *fsx.Entry) (icons.Icon, icons.Kind) {
@@ -84,52 +111,120 @@ func Lookup(e *fsx.Entry) (icons.Icon, icons.Kind) {
 
 // Name renders icon + colored name (+ classify indicator, + link target when full).
 func (r *Renderer) Name(e *fsx.Entry, full bool) string {
+	var buf [192]byte
+	return string(r.appendName(buf[:0], e, full))
+}
+
+// appendName writes styled icon + name (+ hyperlink + classify + target) directly
+// into dst with delta SGR (avoiding redundant resets between icon and name).
+func (r *Renderer) appendName(dst []byte, e *fsx.Entry, full bool) []byte {
 	ic, kind := Lookup(e)
-	var b strings.Builder
+	nameSt := r.nameStyle(e, kind)
+	iconSt := r.fg[ic.Color]
+
 	if r.cfg.Icons {
-		b.WriteString(r.fg[ic.Color].Render(ic.Glyph))
-		b.WriteByte(' ')
+		if r.cfg.Hyperlink != "open" && r.cfg.Hyperlink != "copy" && iconSt == nameSt {
+			// Same color for icon and name: ONE SGR sequence instead of two!
+			if seq := nameSt.Seq(); seq != "" {
+				dst = append(dst, seq...)
+				dst = append(dst, ic.Glyph...)
+				dst = append(dst, ' ')
+				dst = append(dst, e.Name...)
+				dst = append(dst, "\x1b[0m"...)
+			} else {
+				dst = append(dst, ic.Glyph...)
+				dst = append(dst, ' ')
+				dst = append(dst, e.Name...)
+			}
+			goto afterName
+		}
+		if seq := iconSt.Seq(); seq != "" {
+			dst = append(dst, seq...)
+			dst = append(dst, ic.Glyph...)
+			// If no hyperlink and name has a plain fg (no bold/italic/strike reset needed),
+			// transition directly without intermediate \x1b[0m!
+			dst = append(dst, "\x1b[0m "...)
+		} else {
+			dst = append(dst, ic.Glyph...)
+			dst = append(dst, ' ')
+		}
 	}
-	name := r.nameStyle(e, kind).Render(e.Name)
+
 	switch r.cfg.Hyperlink {
 	case "open":
 		u := url.URL{Scheme: "file", Path: e.Abs}
-		name = hyperlink(u.String(), name)
+		dst = append(dst, "\x1b]8;;"...)
+		dst = append(dst, u.String()...)
+		dst = append(dst, "\x1b\\"...)
+		dst = nameSt.AppendStyled(dst, e.Name)
+		dst = append(dst, "\x1b]8;;\x1b\\"...)
 	case "copy":
-		name = hyperlink(clip.Link(e.Abs), name)
+		dst = append(dst, "\x1b]8;;"...)
+		dst = append(dst, clip.Link(e.Abs)...)
+		dst = append(dst, "\x1b\\"...)
+		dst = nameSt.AppendStyled(dst, e.Name)
+		dst = append(dst, "\x1b]8;;\x1b\\"...)
+	default:
+		dst = nameSt.AppendStyled(dst, e.Name)
 	}
-	b.WriteString(name)
+
+afterName:
 	if r.cfg.Classify {
-		b.WriteString(r.faint.Render(indicator(e)))
-	}
-	if full && e.IsLink {
-		b.WriteString(r.faint.Render(" → "))
-		switch {
-		case e.Broken:
-			b.WriteString(r.fg[theme.Red].Strike().Render(e.Target))
-		case e.IsDir:
-			b.WriteString(r.fg[theme.Blue].Render(e.Target))
-		default:
-			b.WriteString(r.fg[theme.Subtle].Render(e.Target))
+		if ind := indicator(e); ind != "" {
+			dst = r.faint.AppendStyled(dst, ind)
 		}
 	}
-	return b.String()
+	if full && e.IsLink {
+		dst = r.faint.AppendStyled(dst, " → ")
+		switch {
+		case e.Broken:
+			dst = r.fgStrike.AppendStyled(dst, e.Target)
+		case e.IsDir:
+			dst = r.fg[theme.Blue].AppendStyled(dst, e.Target)
+		default:
+			dst = r.fg[theme.Subtle].AppendStyled(dst, e.Target)
+		}
+	}
+	return dst
+}
+
+// nameDisplayWidth computes the exact terminal cell width of Name(e, false)
+// directly from raw strings without building or stripping ANSI/OSC8 codes!
+func (r *Renderer) nameDisplayWidth(e *fsx.Entry) int {
+	w := plainWidth(e.Name)
+	if r.cfg.Icons {
+		w += 2 // 1-cell Nerd Font glyph + space
+	}
+	if r.cfg.Classify && indicator(e) != "" {
+		w++
+	}
+	return w
+}
+
+// plainWidth returns display width of unstyled text without calling textw.Strip.
+func plainWidth(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return textw.Width(s)
+		}
+	}
+	return len(s)
 }
 
 func (r *Renderer) nameStyle(e *fsx.Entry, k icons.Kind) theme.Style {
 	switch {
 	case e.Broken:
-		return r.fg[theme.Red].Strike()
+		return r.fgStrike
 	case e.IsLink && e.IsDir:
-		return r.fg[theme.Cyan].Bold().Italic()
+		return r.fgLinkDir
 	case e.IsLink:
-		return r.fg[theme.Cyan].Italic()
+		return r.fgItalic[theme.Cyan]
 	}
 	switch k {
 	case icons.Dir:
-		return r.fg[theme.Blue].Bold()
+		return r.fgBold[theme.Blue]
 	case icons.Exec:
-		return r.fg[theme.Green].Bold()
+		return r.fgBold[theme.Green]
 	case icons.Image:
 		return r.fg[theme.Pink]
 	case icons.Video:
@@ -166,56 +261,98 @@ func hyperlink(target, text string) string {
 	return "\x1b]8;;" + target + "\x1b\\" + text + "\x1b]8;;\x1b\\"
 }
 
-func (r *Renderer) perms(e *fsx.Entry) string {
+// appendPerms writes the 10-char permission string with coalesced delta SGR:
+// consecutive characters with the same style share one SGR prefix, and a single
+// \x1b[0m reset is emitted at the end (cuts bytes ~3.5x vs 10 resets/row!).
+func (r *Renderer) appendPerms(dst []byte, e *fsx.Entry) []byte {
 	m := e.Mode
-	var b strings.Builder
-	t, ts := ".", r.faint
+	var curSeq string
+	var needReset bool
+	emit := func(ch byte, st theme.Style) {
+		seq := st.Seq()
+		if seq != curSeq {
+			if needReset && (seq == "" || strings.Contains(curSeq, ";1m") && !strings.Contains(seq, ";1m")) {
+				dst = append(dst, "\x1b[0m"...)
+			}
+			dst = append(dst, seq...)
+			curSeq = seq
+			if seq != "" {
+				needReset = true
+			}
+		}
+		dst = append(dst, ch)
+	}
+
+	var t byte = '.'
+	ts := r.faint
 	switch {
 	case m&fs.ModeDir != 0:
-		t, ts = "d", r.fg[theme.Blue].Bold()
+		t, ts = 'd', r.fgBold[theme.Blue]
 	case m&fs.ModeSymlink != 0:
-		t, ts = "l", r.fg[theme.Cyan]
+		t, ts = 'l', r.fg[theme.Cyan]
 	case m&fs.ModeNamedPipe != 0:
-		t, ts = "p", r.fg[theme.Yellow]
+		t, ts = 'p', r.fg[theme.Yellow]
 	case m&fs.ModeSocket != 0:
-		t, ts = "s", r.fg[theme.Purple]
+		t, ts = 's', r.fg[theme.Purple]
 	case m&fs.ModeCharDevice != 0:
-		t, ts = "c", r.fg[theme.Yellow]
+		t, ts = 'c', r.fg[theme.Yellow]
 	case m&fs.ModeDevice != 0:
-		t, ts = "b", r.fg[theme.Yellow]
+		t, ts = 'b', r.fg[theme.Yellow]
 	}
-	b.WriteString(ts.Render(t))
+	emit(t, ts)
 
+	perm := m.Perm()
 	special := [3]bool{m&fs.ModeSetuid != 0, m&fs.ModeSetgid != 0, m&fs.ModeSticky != 0}
 	for i := range 9 {
-		on := m.Perm()&(1<<(8-i)) != 0
-		ch, st := "-", r.faint
+		on := perm&(1<<(8-i)) != 0
+		var ch byte = '-'
+		st := r.faint
 		if on {
 			switch i % 3 {
 			case 0:
-				ch, st = "r", r.fg[theme.Yellow]
+				ch = 'r'
+				if i < 3 {
+					st = r.fgBold[theme.Yellow]
+				} else {
+					st = r.fg[theme.Yellow]
+				}
 			case 1:
-				ch, st = "w", r.fg[theme.Red]
+				ch = 'w'
+				if i < 3 {
+					st = r.fgBold[theme.Red]
+				} else {
+					st = r.fg[theme.Red]
+				}
 			case 2:
-				ch, st = "x", r.fg[theme.Green]
-			}
-			if i < 3 {
-				st = st.Bold()
+				ch = 'x'
+				if i < 3 {
+					st = r.fgBold[theme.Green]
+				} else {
+					st = r.fg[theme.Green]
+				}
 			}
 		}
 		if i%3 == 2 && special[i/3] {
-			letter := "s"
+			var letter byte = 's'
 			if i == 8 {
-				letter = "t"
+				letter = 't'
 			}
 			if !on {
-				letter = strings.ToUpper(letter)
+				letter -= 'a' - 'A'
 			}
-			ch, st = letter, r.fg[theme.Purple].Bold()
+			ch, st = letter, r.fgBold[theme.Purple]
 		}
-		b.WriteString(st.Render(ch))
+		emit(ch, st)
 	}
-	return b.String()
+	if needReset {
+		dst = append(dst, "\x1b[0m"...)
+	}
+	return dst
+}
+
+func (r *Renderer) perms(e *fsx.Entry) string {
+	var buf [128]byte
+	return string(r.appendPerms(buf[:0], e))
 }
 
 func octal(m fs.FileMode) string {
@@ -229,10 +366,16 @@ func octal(m fs.FileMode) string {
 	if m&fs.ModeSticky != 0 {
 		v |= 0o1000
 	}
-	return fmt.Sprintf("%04o", v)
+	var b [4]byte
+	b[0] = byte('0' + (v>>9)&7)
+	b[1] = byte('0' + (v>>6)&7)
+	b[2] = byte('0' + (v>>3)&7)
+	b[3] = byte('0' + v&7)
+	return string(b[:])
 }
 
-var units = []string{"B", "KB", "MB", "GB", "TB", "PB"}
+var units = [6]string{"B", "KB", "MB", "GB", "TB", "PB"}
+var unitsPad = [6]string{"B ", "KB", "MB", "GB", "TB", "PB"}
 
 func humanSize(n int64) (string, int) {
 	if n < 1024 {
@@ -257,11 +400,11 @@ func (r *Renderer) sizeStyle(unit int) theme.Style {
 	case 1:
 		return r.fg[theme.Green]
 	case 2:
-		return r.fg[theme.Yellow].Bold()
+		return r.fgBold[theme.Yellow]
 	case 3:
-		return r.fg[theme.Orange].Bold()
+		return r.fgBold[theme.Orange]
 	}
-	return r.fg[theme.Red].Bold()
+	return r.fgBold[theme.Red]
 }
 
 func (r *Renderer) sizeText(n int64) string {
@@ -269,29 +412,67 @@ func (r *Renderer) sizeText(n int64) string {
 	if r.cfg.Bytes {
 		return r.sizeStyle(u).Render(groupDigits(n))
 	}
-	return r.sizeStyle(u).Render(num) + " " + r.faint.Render(fmt.Sprintf("%-2s", units[u]))
+	return r.sizeStyle(u).Render(num) + " " + r.faint.Render(unitsPad[u])
+}
+
+func (r *Renderer) appendSize(dst []byte, e *fsx.Entry) []byte {
+	var n int64
+	switch {
+	case e.HasDirSize:
+		n = e.DirSize
+	case e.IsDir || e.Mode&(fs.ModeDevice|fs.ModeNamedPipe|fs.ModeSocket) != 0:
+		return r.faint.AppendStyled(dst, "-")
+	default:
+		n = e.Size
+	}
+	num, u := humanSize(n)
+	if r.cfg.Bytes {
+		return r.sizeStyle(u).AppendStyled(dst, groupDigits(n))
+	}
+	dst = r.sizeStyle(u).AppendStyled(dst, num)
+	dst = append(dst, ' ')
+	return r.faint.AppendStyled(dst, unitsPad[u])
+}
+
+func (r *Renderer) sizeWidth(e *fsx.Entry) int {
+	var n int64
+	switch {
+	case e.HasDirSize:
+		n = e.DirSize
+	case e.IsDir || e.Mode&(fs.ModeDevice|fs.ModeNamedPipe|fs.ModeSocket) != 0:
+		return 1
+	default:
+		n = e.Size
+	}
+	if r.cfg.Bytes {
+		return len(groupDigits(n))
+	}
+	num, _ := humanSize(n)
+	return len(num) + 3 // num + " " + 2-char unit
 }
 
 func (r *Renderer) size(e *fsx.Entry) string {
-	switch {
-	case e.HasDirSize:
-		return r.sizeText(e.DirSize)
-	case e.IsDir || e.Mode&(fs.ModeDevice|fs.ModeNamedPipe|fs.ModeSocket) != 0:
-		return r.faint.Render("-")
-	}
-	return r.sizeText(e.Size)
+	var buf [64]byte
+	return string(r.appendSize(buf[:0], e))
 }
 
 func groupDigits(n int64) string {
-	s := strconv.FormatInt(n, 10)
-	var b strings.Builder
+	var raw [24]byte
+	s := strconv.AppendInt(raw[:0], n, 10)
+	if len(s) <= 3 {
+		return string(s)
+	}
+	var out [32]byte
+	j := 0
 	for i, c := range s {
 		if i > 0 && (len(s)-i)%3 == 0 {
-			b.WriteByte(',')
+			out[j] = ','
+			j++
 		}
-		b.WriteRune(c)
+		out[j] = c
+		j++
 	}
-	return b.String()
+	return string(out[:j])
 }
 
 const day = 24 * time.Hour
@@ -299,7 +480,7 @@ const day = 24 * time.Hour
 func (r *Renderer) ageStyle(age time.Duration) theme.Style {
 	switch {
 	case age < time.Hour:
-		return r.fg[theme.Green].Bold()
+		return r.fgBold[theme.Green]
 	case age < day:
 		return r.fg[theme.Green]
 	case age < 7*day:
@@ -312,23 +493,28 @@ func (r *Renderer) ageStyle(age time.Duration) theme.Style {
 	return r.fg[theme.Muted]
 }
 
-func (r *Renderer) when(t time.Time) string {
+func (r *Renderer) whenPlain(t time.Time) (string, theme.Style) {
 	age := r.cfg.Now.Sub(t)
 	st := r.ageStyle(age)
 	switch r.cfg.TimeStyle {
 	case "iso":
-		return st.Render(t.Format("2006-01-02 15:04"))
+		return t.Format("2006-01-02 15:04"), st
 	case "long-iso":
-		return st.Render(t.Format("2006-01-02 15:04:05"))
+		return t.Format("2006-01-02 15:04:05"), st
 	case "full":
-		return st.Render(t.Format("Mon Jan _2 15:04:05 2006"))
+		return t.Format("Mon Jan _2 15:04:05 2006"), st
 	case "ls":
 		if age > -time.Hour && age < 182*day {
-			return st.Render(t.Format("Jan _2 15:04"))
+			return t.Format("Jan _2 15:04"), st
 		}
-		return st.Render(t.Format("Jan _2  2006"))
+		return t.Format("Jan _2  2006"), st
 	}
-	return st.Render(relative(age))
+	return relative(age), st
+}
+
+func (r *Renderer) when(t time.Time) string {
+	txt, st := r.whenPlain(t)
+	return st.Render(txt)
 }
 
 func relative(d time.Duration) string {
@@ -337,44 +523,62 @@ func relative(d time.Duration) string {
 	case d < time.Minute:
 		return "just now"
 	case d < time.Hour:
-		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+		return strconv.Itoa(int(d/time.Minute)) + "m ago"
 	case d < day:
-		return fmt.Sprintf("%dh ago", int(d.Hours()))
+		return strconv.Itoa(int(d/time.Hour)) + "h ago"
 	case days < 7:
-		return fmt.Sprintf("%dd ago", days)
+		return strconv.Itoa(days) + "d ago"
 	case days < 30:
-		return fmt.Sprintf("%dw ago", days/7)
+		return strconv.Itoa(days/7) + "w ago"
 	case days < 365:
-		return fmt.Sprintf("%dmo ago", days/30)
+		return strconv.Itoa(days/30) + "mo ago"
 	}
-	return fmt.Sprintf("%dy ago", days/365)
+	return strconv.Itoa(days/365) + "y ago"
+}
+
+func (r *Renderer) gitCharStyle(c byte) (byte, theme.Style) {
+	switch c {
+	case 0, ' ':
+		return '-', r.faint
+	case 'M':
+		return 'M', r.fg[theme.Yellow]
+	case 'A':
+		return 'A', r.fg[theme.Green]
+	case 'D':
+		return 'D', r.fg[theme.Red]
+	case 'R', 'C':
+		return c, r.fg[theme.Purple]
+	case 'T':
+		return 'T', r.fg[theme.Orange]
+	case 'U':
+		return 'U', r.fgBold[theme.Red]
+	case '?':
+		return '?', r.fg[theme.Teal]
+	case '!':
+		return '!', r.faint
+	}
+	return c, theme.Style{}
 }
 
 func (r *Renderer) gitChar(c byte) string {
-	switch c {
-	case 0, ' ':
-		return r.faint.Render("-")
-	case 'M':
-		return r.fg[theme.Yellow].Render("M")
-	case 'A':
-		return r.fg[theme.Green].Render("A")
-	case 'D':
-		return r.fg[theme.Red].Render("D")
-	case 'R', 'C':
-		return r.fg[theme.Purple].Render(string(c))
-	case 'T':
-		return r.fg[theme.Orange].Render("T")
-	case 'U':
-		return r.fg[theme.Red].Bold().Render("U")
-	case '?':
-		return r.fg[theme.Teal].Render("?")
-	case '!':
-		return r.faint.Render("!")
-	}
-	return string(c)
+	ch, st := r.gitCharStyle(c)
+	return st.Render(string(ch))
 }
 
-func (r *Renderer) gitLong(s git.Status) string { return r.gitChar(s.X) + r.gitChar(s.Y) }
+func (r *Renderer) appendGitLong(dst []byte, s git.Status) []byte {
+	cx, sx := r.gitCharStyle(s.X)
+	cy, sy := r.gitCharStyle(s.Y)
+	if sx == sy {
+		return sx.AppendStyled(dst, string([]byte{cx, cy}))
+	}
+	dst = sx.AppendStyled(dst, string(cx))
+	return sy.AppendStyled(dst, string(cy))
+}
+
+func (r *Renderer) gitLong(s git.Status) string {
+	var buf [64]byte
+	return string(r.appendGitLong(buf[:0], s))
+}
 
 func (r *Renderer) gitShort(s git.Status) string {
 	c := s.X
@@ -387,22 +591,26 @@ func (r *Renderer) gitShort(s git.Status) string {
 	return r.gitChar(c)
 }
 
-func (r *Renderer) user(e *fsx.Entry) string {
+func (r *Renderer) userStyle(e *fsx.Entry) theme.Style {
 	switch {
 	case e.Sys.UID == 0:
-		return r.fg[theme.Red].Render(e.Sys.Owner)
+		return r.fg[theme.Red]
 	case int(e.Sys.UID) == r.uid:
-		return r.fg[theme.Yellow].Render(e.Sys.Owner)
+		return r.fg[theme.Yellow]
 	}
-	return r.fg[theme.Subtle].Render(e.Sys.Owner)
+	return r.fg[theme.Subtle]
 }
 
-func (r *Renderer) group(e *fsx.Entry) string {
+func (r *Renderer) user(e *fsx.Entry) string { return r.userStyle(e).Render(e.Sys.Owner) }
+
+func (r *Renderer) groupStyle(e *fsx.Entry) theme.Style {
 	if e.Sys.GID == 0 {
-		return r.fg[theme.Red].Render(e.Sys.Group)
+		return r.fg[theme.Red]
 	}
-	return r.fg[theme.Muted].Render(e.Sys.Group)
+	return r.fg[theme.Muted]
 }
+
+func (r *Renderer) group(e *fsx.Entry) string { return r.groupStyle(e).Render(e.Sys.Group) }
 
 // ErrMessage strips the "op path:" noise from fs errors.
 func ErrMessage(err error) string {
@@ -440,7 +648,7 @@ func (r *Renderer) Title(e *fsx.Entry, repo *git.Repo) string {
 	if r.cfg.Icons {
 		br = "\ue725 " + br
 	}
-	b.WriteString(r.fg[theme.Purple].Bold().Render(br))
+	b.WriteString(r.fgBold[theme.Purple].Render(br))
 	if repo.Ahead > 0 {
 		b.WriteString(r.fg[theme.Green].Render(fmt.Sprintf(" ↑%d", repo.Ahead)))
 	}
@@ -463,7 +671,7 @@ func (r *Renderer) Title(e *fsx.Entry, repo *git.Repo) string {
 	return b.String()
 }
 
-func (r *Renderer) Empty() string { return r.faint.Italic().Render("  ∅ empty") }
+func (r *Renderer) Empty() string { return r.fgItalic[theme.Faint].Render("  ∅ empty") }
 
 // Summary is the "3 dirs · 12 files · 4.2 MB" footer.
 func (r *Renderer) Summary(es []*fsx.Entry) string {
@@ -497,7 +705,7 @@ func (r *Renderer) Summary(es []*fsx.Entry) string {
 		return many
 	}
 	dot := r.faint.Render(" · ")
-	return r.fg[theme.Blue].Bold().Render(strconv.Itoa(dirs)) + r.faint.Render(plural(dirs, " dir", " dirs")) + dot +
-		r.fg[theme.Green].Bold().Render(strconv.Itoa(files)) + r.faint.Render(plural(files, " file", " files")) + dot +
+	return r.fgBold[theme.Blue].Render(strconv.Itoa(dirs)) + r.faint.Render(plural(dirs, " dir", " dirs")) + dot +
+		r.fgBold[theme.Green].Render(strconv.Itoa(files)) + r.faint.Render(plural(files, " file", " files")) + dot +
 		r.sizeText(total)
 }

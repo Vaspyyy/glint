@@ -1,14 +1,12 @@
 package fsx
 
 import (
-	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
-	"strings"
 	"sync"
-	"sync/atomic"
+
+	"github.com/Vaspyyy/glint/internal/walk"
 )
 
 // Regen describes a folder of regenerable build output or caches.
@@ -28,6 +26,22 @@ var regenerable = map[string]string{
 	"dist": "a rebuild recreates it", ".cache": "safe to delete", ".parcel-cache": "safe to delete", ".turbo": "safe to delete",
 }
 
+var (
+	regenSetOnce sync.Once
+	regenSet     map[string]bool
+)
+
+func getRegenerableSet() map[string]bool {
+	regenSetOnce.Do(func() {
+		m := make(map[string]bool, len(regenerable))
+		for k := range regenerable {
+			m[k] = true
+		}
+		regenSet = m
+	})
+	return regenSet
+}
+
 // RegenHint reports whether a folder name is regenerable and how.
 func RegenHint(name string) (string, bool) {
 	h, ok := regenerable[name]
@@ -37,76 +51,51 @@ func RegenHint(name string) (string, bool) {
 // DiskUsage measures every entry like du (allocated blocks, hardlinks counted
 // once) and finds the regenerable folders inside them. Sets DiskSize/Regen.
 func DiskUsage(es []*Entry) []Regen {
-	var seen sync.Map
-	var mu sync.Mutex
-	var regens []Regen
-	count := func(info fs.FileInfo) int64 {
-		b, key, linked := OnDisk(info)
-		if linked {
-			if _, dup := seen.LoadOrStore(key, true); dup {
-				return 0
-			}
-		}
-		return b
+	if len(es) == 0 {
+		return nil
 	}
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0)*2)
+	var rootDir string
+	byName := make(map[string]*Entry, len(es))
 	for _, e := range es {
 		if e.Name == "." || e.Name == ".." {
 			continue
 		}
-		info, err := os.Lstat(e.Path)
-		if err != nil {
-			continue
+		if rootDir == "" {
+			rootDir = filepath.Dir(e.Abs)
 		}
-		if !info.IsDir() {
-			e.DiskSize, e.HasDisk = count(info), true
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			var total, regen atomic.Int64
-			local := map[string]int64{} // regenerable root → size
-			filepath.WalkDir(e.Path, func(p string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
-					return nil
-				}
-				info, err := d.Info()
-				if err != nil {
-					return nil
-				}
-				b := count(info)
-				total.Add(b)
-				rel, _ := filepath.Rel(filepath.Dir(e.Path), p)
-				parts := strings.Split(filepath.ToSlash(rel), "/")
-				for i, part := range parts[:len(parts)-1] {
-					if _, ok := regenerable[part]; ok {
-						regen.Add(b)
-						local[strings.Join(parts[:i+1], "/")] += b
-						break
-					}
-				}
-				return nil
-			})
-			e.DiskSize, e.Regen, e.HasDisk = total.Load(), regen.Load(), true
-			mu.Lock()
-			for path, size := range local {
-				base := filepath.Base(path)
-				hint := regenerable[base]
-				if base == "target" {
-					if _, err := os.Stat(filepath.Join(filepath.Dir(e.Path), filepath.Dir(path), "Cargo.toml")); err != nil {
-						hint = "build output"
-					}
-				}
-				regens = append(regens, Regen{Path: path, Size: size, Hint: hint})
-			}
-			mu.Unlock()
-		}()
+		byName[e.Name] = e
 	}
-	wg.Wait()
+	if len(byName) == 0 {
+		return nil
+	}
+	tops, err := walk.DiskUsage(rootDir, walk.DUOptions{
+		RegenDirs:  getRegenerableSet(),
+		TrackRegen: true,
+		Ignore: func(name string) bool {
+			return byName[name] == nil
+		},
+	})
+	if err != nil {
+		return nil
+	}
+	var regens []Regen
+	for _, t := range tops {
+		e := byName[t.Name]
+		if e == nil {
+			continue
+		}
+		e.DiskSize, e.Regen, e.HasDisk = t.Size, t.Regen, true
+		for path, size := range t.Regens {
+			base := filepath.Base(path)
+			hint := regenerable[base]
+			if base == "target" {
+				if _, err := os.Stat(filepath.Join(rootDir, filepath.Dir(path), "Cargo.toml")); err != nil {
+					hint = "build output"
+				}
+			}
+			regens = append(regens, Regen{Path: path, Size: size, Hint: hint})
+		}
+	}
 	sort.Slice(regens, func(i, j int) bool { return regens[i].Size > regens[j].Size })
 	return regens
 }

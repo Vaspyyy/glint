@@ -5,8 +5,6 @@ import (
 	"io"
 	"strings"
 
-	"github.com/spf13/pflag"
-
 	"github.com/Vaspyyy/glint/internal/config"
 	"github.com/Vaspyyy/glint/internal/textw"
 	"github.com/Vaspyyy/glint/internal/theme"
@@ -26,7 +24,7 @@ var helpGroups = []struct {
 	{"Setup", []string{"init", "auto-ls", "config", "no-config", "help", "version"}},
 }
 
-func printHelp(w io.Writer, flags *pflag.FlagSet, p *theme.Painter) {
+func printHelp(w io.Writer, flags *flagSet, p *theme.Painter) {
 	title := p.Fg(theme.Purple).Bold()
 	head := p.Fg(theme.Blue).Bold()
 	short := p.Fg(theme.Green)

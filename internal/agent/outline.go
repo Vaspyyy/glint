@@ -42,13 +42,28 @@ func Outline(path string, limit int) []Symbol {
 	return outline.Parse(path, data, limit)
 }
 
+// outlineRefsFromBytes parses symbols from already-read file bytes, avoiding
+// re-opening and re-reading the file. When limit > 0, the returned slices are
+// capped to limit (ordinals still count the whole file).
+func outlineRefsFromBytes(path string, data []byte, limit int) ([]Symbol, []string) {
+	if int64(len(data)) > outline.MaxSize {
+		return nil, nil
+	}
+	syms := outline.Parse(path, data, wholeFile)
+	names := refNames(syms)
+	if limit > 0 && len(syms) > limit {
+		syms, names = syms[:limit], names[:limit]
+	}
+	return syms, names
+}
+
 // outlineRefs returns the first limit symbols of a source file and the name
 // a ref gives each (see refNames). Ordinals count the whole file, so a
 // name reads the same here as in the single-file view.
 func outlineRefs(path string, limit int) ([]Symbol, []string) {
 	syms := Outline(path, wholeFile)
 	names := refNames(syms)
-	if len(syms) > limit {
+	if limit > 0 && len(syms) > limit {
 		syms, names = syms[:limit], names[:limit]
 	}
 	return syms, names
@@ -165,8 +180,13 @@ func File(path string, st fs.FileInfo, opt Options, here func() *repo.Info, limi
 	if len(n.symbols) == 0 { // like the text view: no outline for binary, huge or symlinked files
 		return f, nil, c.st.Context()
 	}
-	// the whole file, so ordinals count every definition (files are at most outline.MaxSize)
-	syms := report.Symbols(f.Path, Outline(abs, math.MaxInt))
+	// fileNode already parsed the whole outline from the single read (unless
+	// the file exceeded wholeFile symbols, in which case re-parse unbounded).
+	rawSyms := n.symbols
+	if len(rawSyms) >= wholeFile {
+		rawSyms = Outline(abs, math.MaxInt)
+	}
+	syms := report.Symbols(f.Path, rawSyms)
 	if len(syms) > limit {
 		truncated = &report.Truncated{Shown: limit, Total: len(syms)}
 		syms = syms[:limit]

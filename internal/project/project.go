@@ -80,8 +80,9 @@ func Detect(dir string, names []string) *Info {
 		return in
 	case has["Cargo.toml"]:
 		in := &Info{Stack: "Rust", Glyph: "\ue7a8", Color: theme.Orange}
-		in.Name = tomlKey(read("Cargo.toml"), "package", "name")
-		if in.Name == "" && strings.Contains(read("Cargo.toml"), "[workspace]") {
+		cargo := read("Cargo.toml")
+		in.Name = tomlKey(cargo, "package", "name")
+		if in.Name == "" && strings.Contains(cargo, "[workspace]") {
 			in.Detail = "workspace"
 		}
 		return in

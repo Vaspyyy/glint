@@ -47,13 +47,14 @@ type Options struct {
 	// context: line. PRISM_NO_CONTEXT=1 and NoGit do the same.
 	NoContext bool
 
-	sameAge   string    // set when most top-level entries share an age: said once in the header
-	workspace bool      // listing a folder of projects that isn't itself a repo
-	ctx       *workCtx  // the listed repository's context; nil when there's none
-	sym       *workCtx  // where symbols get their marks, if not from ctx
-	prefix    string    // the listing root relative to that repository's root
-	base      string    // where ctx starts, relative to the listing root: "" or an opened project
-	cs        *contexts // the run's contexts
+	sameAge     string    // set when most top-level entries share an age: said once in the header
+	workspace   bool      // listing a folder of projects that isn't itself a repo
+	fullOutline bool      // single-file mode: keep all symbols from the first read
+	ctx         *workCtx  // the listed repository's context; nil when there's none
+	sym         *workCtx  // where symbols get their marks, if not from ctx
+	prefix      string    // the listing root relative to that repository's root
+	base        string    // where ctx starts, relative to the listing root: "" or an opened project
+	cs          *contexts // the run's contexts
 }
 
 func (o *Options) defaults() {
@@ -184,9 +185,21 @@ func errMsg(err error) string {
 
 type item struct {
 	abs    string
-	info   fs.FileInfo
+	rel    string // optional: precomputed relative to listing root
+	mode   fs.FileMode
+	size   int64
+	mtime  time.Time
+	isDir  bool
 	git    git.Status
 	hasGit bool // listed by a nested repo, so git is the authority on it
+	valid  bool
+}
+
+func itemFromInfo(abs string, info fs.FileInfo, gs git.Status, hasGit bool) item {
+	return item{
+		abs: abs, mode: info.Mode(), size: info.Size(), mtime: info.ModTime(),
+		isDir: info.IsDir(), git: gs, hasGit: hasGit, valid: true,
+	}
 }
 
 // nestedRepo is a git repo found inside a non-git scan.
@@ -196,15 +209,23 @@ type nestedRepo struct {
 	last    *git.Commit
 }
 
+type headResult struct {
+	last  *git.Commit
+	files []string
+	total int
+}
+
 type scan struct {
-	files       []string // absolute paths (git listing, before stat)
-	items       []item   // stat'ed files
+	files       []string // absolute paths (git ls-files fallback, before stat)
+	items       []item   // stat'ed or index-loaded files
 	skipped     []string // relative dirs skipped as junk/hidden
 	partial     bool
 	partialDirs map[string]bool        // top-level dirs whose walk was cut short
 	nested      map[string]bool        // relative dirs that are their own git repos
 	repos       map[string]*nestedRepo // nested repos found while walking, by relative path
 	repo        *git.Repo
+	repoChanges int // total uncommitted changes in the whole repo
+	headInfo    func() headResult
 	ignored     []string
 	changes     []git.Change
 	rootAbs     string
@@ -217,7 +238,7 @@ func gather(root string, opt Options) *scan {
 	s := &scan{rootAbs: abs, nested: map[string]bool{}, partialDirs: map[string]bool{}, repos: map[string]*nestedRepo{},
 		statusOf: func(string) git.Status { return git.Status{} }}
 	if !opt.NoGit {
-		repo, err := git.Open(abs)
+		repo, err := git.OpenWhole(abs)
 		switch {
 		case err != nil || repo == nil:
 		case repo.Root != abs && repo.Status(abs).Ignored():
@@ -227,6 +248,42 @@ func gather(root string, opt Options) *scan {
 			s.statusOf = repo.Status
 			s.ignored = repo.Ignored(abs)
 			s.changes = repo.Changes(abs)
+			if repo.Root == abs {
+				s.repoChanges = len(s.changes)
+			} else {
+				s.repoChanges = len(repo.Changes(repo.Root))
+			}
+			// Start fetching HEAD commit + HEAD files in the background while
+			// we build the tree and compute details (1 git show instead of 2).
+			if !repo.NoCommits {
+				ch := make(chan headResult, 1)
+				go func() {
+					last, files, total := repo.HeadInfo(6)
+					ch <- headResult{last: last, files: files, total: total}
+				}()
+				s.headInfo = sync.OnceValue(func() headResult { return <-ch })
+			}
+			// Fast path: read .git/index directly (0 git ls-files, ~0 os.Lstat!).
+			if entries, ok := repo.TrackedEntries(abs); ok {
+				if len(entries) > maxScan {
+					entries, s.partial = entries[:maxScan], true
+				}
+				rootSlash := abs
+				if rootSlash != "" && rootSlash[len(rootSlash)-1] != '/' {
+					rootSlash += "/"
+				}
+				items := make([]item, len(entries))
+				for i := range entries {
+					e := &entries[i]
+					rel := strings.TrimPrefix(e.Abs, rootSlash)
+					items[i] = item{
+						abs: e.Abs, rel: rel, mode: e.Mode, size: e.Size,
+						mtime: e.Mtime, isDir: e.IsDir, git: e.Git, hasGit: true, valid: true,
+					}
+				}
+				s.items = items
+				return s
+			}
 			s.files = repo.TrackedFiles(abs)
 			if len(s.files) > maxScan {
 				s.files, s.partial = s.files[:maxScan], true
@@ -245,23 +302,37 @@ func (s *scan) listRepo(dir, rel string, mu *sync.Mutex) ([]item, bool) {
 	if err != nil || repo == nil || repo.Root != dir {
 		return nil, false
 	}
-	files := repo.TrackedFiles(dir)
-	items := make([]item, len(files))
-	fsx.Parallel(len(files), func(i int) {
-		if info, err := os.Lstat(files[i]); err == nil {
-			items[i] = item{abs: files[i], info: info, git: repo.Status(files[i]), hasGit: true}
-		}
-	})
-	kept := items[:0]
-	for _, it := range items {
-		if it.info != nil {
-			kept = append(kept, it)
-		}
-	}
-	nr := &nestedRepo{repo: repo, changes: len(repo.Changes(dir))}
+	// Run LastCommit concurrently with reading .git/index.
+	var last *git.Commit
+	var lwg sync.WaitGroup
 	if !repo.NoCommits {
-		nr.last = repo.LastCommit()
+		lwg.Add(1)
+		go func() {
+			defer lwg.Done()
+			last = repo.LastCommit()
+		}()
 	}
+	var kept []item
+	if entries, ok := repo.TrackedEntries(dir); ok {
+		kept = make([]item, len(entries))
+		for i := range entries {
+			e := &entries[i]
+			kept[i] = item{
+				abs: e.Abs, mode: e.Mode, size: e.Size, mtime: e.Mtime,
+				isDir: e.IsDir, git: e.Git, hasGit: true, valid: true,
+			}
+		}
+	} else {
+		files := repo.TrackedFiles(dir)
+		kept = make([]item, 0, len(files))
+		for _, f := range files {
+			if info, lerr := os.Lstat(f); lerr == nil {
+				kept = append(kept, itemFromInfo(f, info, repo.Status(f), true))
+			}
+		}
+	}
+	lwg.Wait()
+	nr := &nestedRepo{repo: repo, changes: len(repo.Changes(dir)), last: last}
 	mu.Lock()
 	s.repos[rel] = nr
 	s.nested[rel] = true
@@ -287,7 +358,8 @@ func (s *scan) walk(abs string, opt Options) {
 			}
 			if d.IsDir() {
 				rel, _ := filepath.Rel(abs, p)
-				if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil && !opt.NoGit {
+				_, hasDotGit := os.Lstat(filepath.Join(p, ".git"))
+				if hasDotGit == nil && !opt.NoGit {
 					if its, ok := s.listRepo(p, filepath.ToSlash(rel), &mu); ok {
 						items = append(items, its...)
 						total.Add(int64(len(its)))
@@ -300,7 +372,7 @@ func (s *scan) walk(abs string, opt Options) {
 					}
 					return filepath.SkipDir
 				}
-				if _, err := os.Lstat(filepath.Join(p, ".git")); err == nil {
+				if hasDotGit == nil {
 					nested[filepath.ToSlash(rel)] = true
 				}
 				return nil
@@ -310,7 +382,7 @@ func (s *scan) walk(abs string, opt Options) {
 				return filepath.SkipAll
 			}
 			if info, err := d.Info(); err == nil {
-				items = append(items, item{abs: p, info: info})
+				items = append(items, itemFromInfo(p, info, git.Status{}, false))
 			}
 			return nil
 		})
@@ -330,7 +402,7 @@ func (s *scan) walk(abs string, opt Options) {
 		if !e.IsDir() {
 			if info, err := e.Info(); err == nil {
 				mu.Lock()
-				s.items = append(s.items, item{abs: p, info: info})
+				s.items = append(s.items, itemFromInfo(p, info, git.Status{}, false))
 				mu.Unlock()
 			}
 			continue
@@ -398,26 +470,35 @@ func build(s *scan, opt Options) (*node, int) {
 		items = make([]item, len(s.files))
 		fsx.Parallel(len(s.files), func(i int) {
 			if info, err := os.Lstat(s.files[i]); err == nil {
-				items[i] = item{abs: s.files[i], info: info}
+				items[i] = itemFromInfo(s.files[i], info, git.Status{}, false)
 			}
 		})
 	}
+	rootSlash := s.rootAbs
+	if rootSlash != "" && rootSlash[len(rootSlash)-1] != '/' {
+		rootSlash += "/"
+	}
 	cutoff := time.Now().Add(-opt.Since)
 	total := 0
-	for _, it := range items {
-		if it.info == nil {
+	for i := range items {
+		it := &items[i]
+		if !it.valid {
 			continue // deleted in the work tree; shows up under "changed"
 		}
-		rel, err := filepath.Rel(s.rootAbs, it.abs)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			continue
+		rel := it.rel
+		if rel == "" {
+			if strings.HasPrefix(it.abs, rootSlash) {
+				rel = it.abs[len(rootSlash):]
+			} else {
+				var err error
+				rel, err = filepath.Rel(s.rootAbs, it.abs)
+				if err != nil || strings.HasPrefix(rel, "..") {
+					continue
+				}
+				rel = filepath.ToSlash(rel)
+			}
 		}
-		rel = filepath.ToSlash(rel)
-		parts := strings.Split(rel, "/")
-		if ignoredByGlob(parts, opt.Ignore) {
-			continue
-		}
-		if opt.Since > 0 && !it.info.ModTime().After(cutoff) {
+		if opt.Since > 0 && !it.mtime.After(cutoff) {
 			continue
 		}
 		var gs git.Status
@@ -432,25 +513,37 @@ func build(s *scan, opt Options) (*node, int) {
 		if opt.Changed && (!known || gs.Clean() || gs.Ignored()) {
 			continue
 		}
+		if len(opt.Ignore) > 0 && ignoredRelByGlob(rel, opt.Ignore) {
+			continue
+		}
 		total++
 		cur := root
-		for i, part := range parts[:len(parts)-1] {
+		// Walk path segments without allocating a []string via strings.Split!
+		start := 0
+		for {
+			slash := strings.IndexByte(rel[start:], '/')
+			if slash < 0 {
+				break
+			}
+			end := start + slash
+			part := rel[start:end]
 			next, ok := cur.byName[part]
 			if !ok {
-				r := strings.Join(parts[:i+1], "/")
-				next = newDir(part, r, filepath.Join(s.rootAbs, filepath.FromSlash(r)))
+				r := rel[:end]
+				next = newDir(part, r, rootSlash+r)
 				next.sub = s.nested[r]
 				cur.byName[part] = next
 				cur.kids = append(cur.kids, next)
 			}
 			cur = next
+			start = end + 1
 		}
-		name := parts[len(parts)-1]
-		leaf := &node{name: name, rel: rel, abs: it.abs, mode: it.info.Mode(), size: it.info.Size(), mtime: it.info.ModTime(), git: gs}
-		if it.info.IsDir() { // submodule, or a nested repo seen from the outer repo
+		name := rel[start:]
+		leaf := &node{name: name, rel: rel, abs: it.abs, mode: it.mode, size: it.size, mtime: it.mtime, git: gs}
+		if it.isDir { // submodule, or a nested repo seen from the outer repo
 			leaf.dir, leaf.sub, leaf.gitlink, leaf.byName, leaf.exts = true, true, true, map[string]*node{}, map[string]int{}
 		}
-		if it.info.Mode()&fs.ModeSymlink != 0 {
+		if it.mode&fs.ModeSymlink != 0 {
 			leaf.target, _ = os.Readlink(it.abs)
 		}
 		cur.byName[name] = leaf
@@ -624,6 +717,29 @@ func ignoredByGlob(parts, globs []string) bool {
 	return false
 }
 
+func ignoredRelByGlob(rel string, globs []string) bool {
+	for _, g := range globs {
+		start := 0
+		for {
+			slash := strings.IndexByte(rel[start:], '/')
+			var part string
+			if slash < 0 {
+				part = rel[start:]
+			} else {
+				part = rel[start : start+slash]
+			}
+			if ok, _ := filepath.Match(g, part); ok {
+				return true
+			}
+			if slash < 0 {
+				break
+			}
+			start += slash + 1
+		}
+	}
+	return false
+}
+
 func aggregate(n *node, s *scan) {
 	if !n.dir {
 		return
@@ -758,26 +874,40 @@ func cost(n *node, per int) int {
 	return c
 }
 
-var codeExts = map[string]bool{}
-var dataExts = map[string]bool{}
-var binExts = map[string]bool{}
+var (
+	extMapsOnce sync.Once
+	codeExts    map[string]bool
+	dataExts    map[string]bool
+	binExts     map[string]bool
+	sourceExts  map[string]bool
+)
 
-func init() {
-	for _, e := range strings.Fields(`go rs py pyi js mjs cjs ts mts tsx jsx c h cc cpp cxx hpp hh cs java kt kts rb php lua
+func initExtMaps() {
+	extMapsOnce.Do(func() {
+		codeExts = make(map[string]bool, 96)
+		for _, e := range strings.Fields(`go rs py pyi js mjs cjs ts mts tsx jsx c h cc cpp cxx hpp hh cs java kt kts rb php lua
 		sh bash zsh fish swift zig dart vue svelte astro html css scss sass less gd gdshader glsl wgsl hlsl sql nix ex exs
 		hs ml scala clj el vim toml yaml yml jsonc md mdx rst ini cfg conf mk cmake makefile dockerfile justfile
 		proto graphql tf hcl gradle properties r jl m mm`) {
-		codeExts[e] = true
-	}
-	// text, but usually generated or recorded rather than written: worth far less per line
-	for _, e := range strings.Fields(`txt json jsonl ndjson xml csv tsv log err out trace prof tas snap lock sum map tscn uid`) {
-		dataExts[e] = true
-	}
-	for _, e := range strings.Fields(`png jpg jpeg gif webp bmp ico tif tiff psd xcf svg ogg wav mp3 flac mid midi opus m4a aac
+			codeExts[e] = true
+		}
+		// text, but usually generated or recorded rather than written: worth far less per line
+		dataExts = make(map[string]bool, 32)
+		for _, e := range strings.Fields(`txt json jsonl ndjson xml csv tsv log err out trace prof tas snap lock sum map tscn uid`) {
+			dataExts[e] = true
+		}
+		binExts = make(map[string]bool, 96)
+		for _, e := range strings.Fields(`png jpg jpeg gif webp bmp ico tif tiff psd xcf svg ogg wav mp3 flac mid midi opus m4a aac
 		mp4 mkv webm mov avi zip gz tgz tar xz bz2 zst 7z rar woff woff2 ttf otf eot pdf o a so dll dylib exe bin dat pak
 		wasm blend fbx glb gltf obj mtl dds ktx2 exr hdr lockb pyc class jar iso img import ctex res scn tres`) {
-		binExts[e] = true
-	}
+			binExts[e] = true
+		}
+		sourceExts = make(map[string]bool, 64)
+		for _, e := range strings.Fields(`go rs py pyi js mjs cjs ts mts tsx jsx c h cc cpp cxx hpp hh cs java kt kts rb php lua
+		sh bash zsh fish swift zig dart vue svelte astro gd gdshader glsl wgsl hlsl sql ex exs hs ml scala clj el r jl m mm`) {
+			sourceExts[e] = true
+		}
+	})
 }
 
 // value is how much an agent gains from seeing a directory's contents:
@@ -786,6 +916,7 @@ func value(n *node) float64 {
 	if n.files == 0 {
 		return 0
 	}
+	initExtMaps()
 	var code, other float64
 	for e, c := range n.exts {
 		switch {
@@ -1005,7 +1136,11 @@ func details(root *node, opt Options) {
 			}
 		}
 		if opt.Outline && HasOutline(f.name) {
-			f.symbols, f.refs = outlineRefs(f.abs, 40)
+			limit := 40
+			if opt.fullOutline {
+				limit = 0
+			}
+			f.symbols, f.refs = outlineRefsFromBytes(f.abs, data, limit)
 		}
 	})
 }
@@ -1678,12 +1813,7 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 		if r.Behind > 0 {
 			g += fmt.Sprintf(" behind %d", r.Behind)
 		}
-		inRepo := len(s.changes)
-		if r.Root != s.rootAbs { // s.repo's status was scoped to this folder
-			if full, err := git.Open(r.Root); err == nil && full != nil {
-				inRepo = len(full.Changes(r.Root))
-			}
-		}
+		inRepo := s.repoChanges
 		switch {
 		case r.NoCommits:
 			g += fmt.Sprintf(", no commits yet (%d files untracked/staged)", inRepo)
@@ -1694,7 +1824,11 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 		default:
 			g += fmt.Sprintf(" %d uncommitted", inRepo)
 		}
-		if c := r.LastCommit(); c != nil {
+		var hr headResult
+		if s.headInfo != nil {
+			hr = s.headInfo()
+		}
+		if c := hr.last; c != nil {
 			g += fmt.Sprintf("; HEAD %s %s ago: %s", c.Hash, age(c.Time), c.Subject)
 		}
 		if r.Root != s.rootAbs {
@@ -1754,11 +1888,11 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 	}
 	fmt.Fprintln(w, sum)
 
-	if r := s.repo; r != nil && !r.NoCommits {
-		if files, n := r.HeadFiles(6); n > 0 {
-			line := "HEAD touched: " + strings.Join(files, ", ")
-			if n > len(files) {
-				line += fmt.Sprintf(" +%d more", n-len(files))
+	if s.headInfo != nil {
+		if hr := s.headInfo(); hr.total > 0 {
+			line := "HEAD touched: " + strings.Join(hr.files, ", ")
+			if hr.total > len(hr.files) {
+				line += fmt.Sprintf(" +%d more", hr.total-len(hr.files))
 			}
 			fmt.Fprintln(w, line)
 		}
@@ -1860,12 +1994,22 @@ func listDir(w io.Writer, dir string, opt Options, ctx func() *workCtx) {
 }
 
 var (
-	mdLinkRe  = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]*\)`)
-	mdTagRe   = regexp.MustCompile(`<[^>]+>`)
-	mdEmphRe  = regexp.MustCompile(`(\*\*|__|\*|_)([^*_\s][^*_]*?)(\*\*|__|\*|_)`)
-	mdSkipRe  = regexp.MustCompile(`^(#|<|\[!\[|!\[|\x60\x60\x60|---|===|\||>|\[.*\]:|\s*[-*+] )`)
-	readmeRes = []string{"README.md", "readme.md", "Readme.md", "README", "README.rst", "README.txt", "README.markdown"}
+	mdRegexOnce sync.Once
+	mdLinkRe    *regexp.Regexp
+	mdTagRe     *regexp.Regexp
+	mdEmphRe    *regexp.Regexp
+	mdSkipRe    *regexp.Regexp
+	readmeRes   = []string{"README.md", "readme.md", "Readme.md", "README", "README.rst", "README.txt", "README.markdown"}
 )
+
+func initMDRegex() {
+	mdRegexOnce.Do(func() {
+		mdLinkRe = regexp.MustCompile(`!?\[([^\]]*)\]\([^)]*\)`)
+		mdTagRe = regexp.MustCompile(`<[^>]+>`)
+		mdEmphRe = regexp.MustCompile(`(\*\*|__|\*|_)([^*_\s][^*_]*?)(\*\*|__|\*|_)`)
+		mdSkipRe = regexp.MustCompile(`^(#|<|\[!\[|!\[|\x60\x60\x60|---|===|\||>|\[.*\]:|\s*[-*+] )`)
+	})
+}
 
 // readmeSummary returns the first prose paragraph of the README, so an
 // agent learns what a project is without reading the file.
@@ -1880,6 +2024,7 @@ func readmeSummary(dir string) string {
 	if data == nil {
 		return ""
 	}
+	initMDRegex()
 	var para []string
 	inFence := false
 	for _, line := range strings.Split(string(data), "\n") {
@@ -1922,15 +2067,6 @@ func readmeSummary(dir string) string {
 	return text
 }
 
-var sourceExts = map[string]bool{}
-
-func init() {
-	for _, e := range strings.Fields(`go rs py pyi js mjs cjs ts mts tsx jsx c h cc cpp cxx hpp hh cs java kt kts rb php lua
-		sh bash zsh fish swift zig dart vue svelte astro gd gdshader glsl wgsl hlsl sql ex exs hs ml scala clj el r jl m mm`) {
-		sourceExts[e] = true
-	}
-}
-
 func generatedName(name string) bool {
 	l := strings.ToLower(name)
 	for _, p := range []string{".min.", ".pb.", "_pb2", ".generated.", "_generated", ".gen.", "bindings."} {
@@ -1944,6 +2080,7 @@ func generatedName(name string) bool {
 // largestSource names the biggest hand-written source files (vendored and
 // generated code excluded): "where's the meat" in one line.
 func largestSource(root *node) string {
+	initExtMaps()
 	var cands []*node
 	var walk func(*node)
 	walk = func(n *node) {
@@ -2030,20 +2167,34 @@ func fileNode(abs string, st fs.FileInfo, opt Options) *node {
 	if lst, err := os.Lstat(abs); err == nil && lst.Mode()&fs.ModeSymlink != 0 {
 		n.target, _ = os.Readlink(abs)
 	}
-	var repo *git.Repo
+	// Run git status + last-commit lookup concurrently with reading & outlining
+	// the file, and use `git log -1 -- <file>` instead of scanning 1500 commits
+	// of the entire parent directory when heat counts aren't requested.
+	var gwg sync.WaitGroup
 	if !opt.NoGit {
-		repo, _ = git.Open(filepath.Dir(abs))
-	}
-	if repo != nil {
-		n.git = repo.Status(abs)
-		if !n.git.Untracked() && !n.git.Ignored() {
-			hist := repo.History(filepath.Dir(abs), []string{n.name}, opt.Heat)
-			n.commit = hist[n.name]
-		}
+		gwg.Add(1)
+		go func() {
+			defer gwg.Done()
+			repo, _ := git.Open(filepath.Dir(abs))
+			if repo == nil {
+				return
+			}
+			n.git = repo.Status(abs)
+			if !n.git.Untracked() && !n.git.Ignored() {
+				if opt.Heat {
+					hist := repo.History(filepath.Dir(abs), []string{n.name}, true)
+					n.commit = hist[n.name]
+				} else {
+					n.commit = repo.LastCommitFor(abs)
+				}
+			}
+		}()
 	}
 	opt.Outline = true
+	opt.fullOutline = true
 	parent := &node{dir: true, kids: []*node{n}, expanded: true}
 	details(parent, opt)
+	gwg.Wait()
 	return n
 }
 
@@ -2081,8 +2232,7 @@ func describeFile(w io.Writer, path string, st fs.FileInfo, opt Options, here fu
 		return
 	}
 	const maxSyms = 150
-	syms := Outline(abs, wholeFile)
-	names := refNames(syms)
+	syms, names := n.symbols, n.refs
 	var defines []string
 	shownN := 0
 	for i, s := range syms {

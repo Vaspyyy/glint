@@ -2,6 +2,7 @@ package tui
 
 import (
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -35,19 +36,26 @@ var langByExt = map[string]lang{
 	"lua": dash, "sql": dash, "hs": dash, "rig": {},
 }
 
-var keywords = func() map[string]bool {
-	m := map[string]bool{}
-	for _, k := range strings.Fields(`func function fn def class struct enum interface type return if else elif
+var (
+	keywordsOnce sync.Once
+	keywordsMap  map[string]bool
+)
+
+func isKeyword(w string) bool {
+	keywordsOnce.Do(func() {
+		keywordsMap = make(map[string]bool, 128)
+		for _, k := range strings.Fields(`func function fn def class struct enum interface type return if else elif
 		for while loop match switch case break continue import from package use mod pub let const var mut static
 		new nil null None true false True False self this super async await try catch except finally raise throw
 		defer go chan select range in is not and or impl trait where export default extends implements public
 		private protected void local then end do elseif lambda with as yield unsafe extern typedef include define
 		map dyn ref crate override final abstract val when object fun suspend namespace using template typename
 		goto sizeof operator virtual inline readonly declare keyof typeof instanceof delete of`) {
-		m[k] = true
-	}
-	return m
-}()
+			keywordsMap[k] = true
+		}
+	})
+	return keywordsMap[w]
+}
 
 type hl struct {
 	kw, str, num, com, fn, typ, punct, text theme.Style
@@ -121,7 +129,7 @@ func (h *hl) line(s string) string {
 				word := rest[:j]
 				after := strings.TrimLeft(rest[j:], " ")
 				switch {
-				case keywords[word]:
+				case isKeyword(word):
 					b.WriteString(h.kw.Render(word))
 				case strings.HasPrefix(after, "("):
 					b.WriteString(h.fn.Render(word))

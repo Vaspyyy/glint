@@ -21,7 +21,11 @@ type Commit struct {
 }
 
 func gitCmd(root string, args ...string) *exec.Cmd {
-	cmd := exec.Command("git", append([]string{"-C", root, "-c", "core.quotePath=false"}, args...)...)
+	bin := gitPathOnce()
+	if bin == "" {
+		bin = "git"
+	}
+	cmd := exec.Command(bin, append([]string{"-C", root, "-c", "core.quotePath=false"}, args...)...)
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	return cmd
 }
@@ -147,6 +151,12 @@ func parseCommit(line string) *Commit {
 	return &Commit{Hash: parts[0], Time: time.Unix(ts, 0), Author: parts[2], Subject: parts[3]}
 }
 
+// LastCommitFor returns the most recent commit touching a single path in ONE
+// fast `git log -1 -- <path>` call (instead of scanning 1500 commits of the dir).
+func (r *Repo) LastCommitFor(path string) *Commit {
+	return r.lastCommitFor(path)
+}
+
 func (r *Repo) lastCommitFor(path string) *Commit {
 	b, err := gitCmd(r.Root, "log", "-1", "--format=%h\x1f%at\x1f%an\x1f%s", "--", path).Output()
 	if err != nil {
@@ -162,6 +172,86 @@ func (r *Repo) LastCommit() *Commit {
 		return nil
 	}
 	return parseCommit(string(b))
+}
+
+// HeadInfo returns HEAD's commit and the paths HEAD touched (at most limit)
+// in ONE `git show` subprocess instead of two separate git invocations.
+func (r *Repo) HeadInfo(limit int) (last *Commit, files []string, total int) {
+	if r.NoCommits {
+		return nil, nil, 0
+	}
+	b, err := gitCmd(r.Root, "show", "--no-renames", "--name-only",
+		"--format=%h\x1f%at\x1f%an\x1f%s", "HEAD").Output()
+	if err != nil {
+		return nil, nil, 0
+	}
+	s := string(b)
+	first, rest, _ := strings.Cut(s, "\n")
+	last = parseCommit(first)
+	for _, f := range strings.Split(rest, "\n") {
+		if f == "" {
+			continue
+		}
+		total++
+		if len(files) < limit {
+			files = append(files, f)
+		}
+	}
+	return last, files, total
+}
+
+// DashActivity returns HEAD's last commit AND the weekly commit histogram over
+// the last n weeks in ONE `git log` subprocess (falling back to `git log -1`
+// only if there were no commits in the last n weeks).
+func (r *Repo) DashActivity(n int) (last *Commit, weekly []int) {
+	weekly = make([]int, n)
+	if r.NoCommits {
+		return nil, weekly
+	}
+	b, err := gitCmd(r.Root, "log", fmt.Sprintf("--since=%d.weeks", n), "--format=%h\x1f%at\x1f%an\x1f%s").Output()
+	if err != nil || len(b) == 0 {
+		return r.LastCommit(), weekly
+	}
+	now := time.Now()
+	first := true
+	for line := range strings.SplitSeq(string(b), "\n") {
+		if line == "" {
+			continue
+		}
+		if first {
+			last = parseCommit(line)
+			first = false
+			if last != nil {
+				week := int(now.Sub(last.Time).Hours() / (24 * 7))
+				if week >= 0 && week < n {
+					weekly[n-1-week]++
+				}
+			}
+			continue
+		}
+		// Extract timestamp (2nd \x1f-delimited field) without allocating SplitN
+		i1 := strings.IndexByte(line, '\x1f')
+		if i1 < 0 {
+			continue
+		}
+		rest := line[i1+1:]
+		i2 := strings.IndexByte(rest, '\x1f')
+		if i2 <= 0 {
+			continue
+		}
+		ts, err := strconv.ParseInt(rest[:i2], 10, 64)
+		if err != nil {
+			continue
+		}
+		week := int(now.Sub(time.Unix(ts, 0)).Hours() / (24 * 7))
+		if week >= 0 && week < n {
+			weekly[n-1-week]++
+		}
+	}
+	if last == nil {
+		last = r.LastCommit()
+	}
+	return last, weekly
 }
 
 // TrackedFiles lists files git knows about (tracked + untracked, not ignored) under dir.

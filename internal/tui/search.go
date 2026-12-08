@@ -10,9 +10,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Vaspyyy/glint/internal/fsx"
+	"github.com/Vaspyyy/glint/internal/icons"
 	"github.com/Vaspyyy/glint/internal/regfile"
-	"github.com/Vaspyyy/glint/internal/render"
 	"github.com/Vaspyyy/glint/internal/textw"
 	"github.com/Vaspyyy/glint/internal/theme"
 )
@@ -40,6 +39,9 @@ type searchState struct {
 	cancel  context.CancelFunc
 	timer   *time.Timer
 	dir     string
+
+	prevKey   string
+	prevLines []string
 }
 
 func (m *model) openSearch() {
@@ -410,7 +412,12 @@ func (m *model) highlightHit(h hit, w int) string {
 
 // hitPreview shows the file around the hit, syntax highlighted, hit line marked.
 func (m *model) hitPreview(h hit, w, height int) []string {
-	data, err := regfile.Read(h.path, 0)
+	s := m.search
+	key := fmt.Sprintf("%s|%d|%d|%d", h.path, h.line, w, height)
+	if s != nil && s.prevKey == key && s.prevLines != nil {
+		return s.prevLines
+	}
+	data, err := regfile.Read(h.path, 1<<20)
 	if err != nil {
 		return []string{m.p.Fg(theme.Red).Render(err.Error())}
 	}
@@ -443,6 +450,10 @@ func (m *model) hitPreview(h hit, w, height int) []string {
 		}
 		out = append(out, row)
 	}
+	if s != nil {
+		s.prevKey = key
+		s.prevLines = out
+	}
 	return out
 }
 
@@ -454,10 +465,6 @@ func pl(n int, word string) string {
 }
 
 func (m *model) fileIcon(path string) string {
-	e, err := fsx.Stat(path, fsx.Options{})
-	if err != nil {
-		return ""
-	}
-	ic, _ := render.Lookup(e)
+	ic, _ := icons.Lookup(icons.Info{Name: filepath.Base(path)})
 	return m.p.Fg(ic.Color).Render(ic.Glyph) + " "
 }

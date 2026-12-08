@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -264,10 +266,67 @@ func (r *Renderer) Reclaim(total, regen int64, regens []fsx.Regen, width int) st
 			break
 		}
 		size := r.sizeText(g.Size)
-		line := "  " + spaces(9-textw.Width(size)) + size + "  " + r.fg[theme.Blue].Render(g.Path+"/") + r.faint.Render("  "+g.Hint)
+		hint := r.faint.Render("  " + g.Hint)
+		if r.cfg.Lumen {
+			if cmd := reclaimCommand(g); cmd != "" {
+				hint = "  " + lumenPromptLink(cmd, r.faint.Render(g.Hint))
+			}
+		}
+		line := "  " + spaces(9-textw.Width(size)) + size + "  " + r.fg[theme.Blue].Render(g.Path+"/") + hint
 		b.WriteString(textw.Truncate(line, width) + "\n")
 	}
 	return b.String()
+}
+
+// reclaimCommand returns a safe single-line shell command that reclaims g,
+// suitable for Lumen's lumen-prompt: link (which types it at the prompt without
+// executing it). Returns "" if the path contains control characters or is too long.
+func reclaimCommand(g fsx.Regen) string {
+	for i := 0; i < len(g.Path); i++ {
+		if g.Path[i] < 0x20 || g.Path[i] == 0x7f {
+			return ""
+		}
+	}
+	var cmd string
+	if g.Hint == "cargo clean" {
+		dir := filepath.Dir(g.Path)
+		if dir == "." || dir == "" {
+			cmd = "cargo clean"
+		} else {
+			cmd = "cargo clean --manifest-path " + shellArg(filepath.Join(dir, "Cargo.toml"))
+		}
+	} else {
+		cmd = "rm -rf " + shellArg(g.Path)
+	}
+	if len(cmd) > 300 {
+		return ""
+	}
+	return cmd
+}
+
+func shellArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-' || c == '+') {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// lumenPromptLink wraps text in a Lumen OSC 8 lumen-prompt: link.
+func lumenPromptLink(cmd, text string) string {
+	enc := strings.ReplaceAll(url.PathEscape(cmd), "+", "%2B")
+	return "\x1b]8;;lumen-prompt:" + enc + "\x1b\\" + text + "\x1b]8;;\x1b\\"
 }
 
 // recycle marks regenerable space (Nerd Font icon, or a plain fallback).

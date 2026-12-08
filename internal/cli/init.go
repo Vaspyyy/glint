@@ -7,8 +7,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/spf13/pflag"
-
 	"github.com/Vaspyyy/glint/internal/config"
 	"github.com/Vaspyyy/glint/internal/fsx"
 	"github.com/Vaspyyy/glint/internal/theme"
@@ -54,12 +52,12 @@ var enumValues = map[string][]string{
 
 func fishQuote(s string) string { return "'" + strings.ReplaceAll(s, "'", `\'`) + "'" }
 
-func fishInit(w io.Writer, flags *pflag.FlagSet, autoLs bool) {
+func fishInit(w io.Writer, flags *flagSet, autoLs bool) {
 	fmt.Fprintln(w, "# glint shell integration: add `glint --init fish | source` to config.fish")
 	fmt.Fprintln(w, "complete -c glint -e")
 	enumValues["sort"] = fsx.SortKeys
 	enumValues["theme"] = theme.Names()
-	flags.VisitAll(func(f *pflag.Flag) {
+	flags.VisitAll(func(f *flagDef) {
 		line := "complete -c glint"
 		if f.Shorthand != "" {
 			line += " -s " + f.Shorthand

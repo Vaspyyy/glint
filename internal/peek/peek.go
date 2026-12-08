@@ -2,13 +2,11 @@
 package peek
 
 import (
-	"archive/tar"
 	"archive/zip"
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
-	"debug/elf"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -107,54 +105,84 @@ func dir(e *fsx.Entry) *fsx.Peek {
 
 const sniffSize = 8 << 10
 
+var readBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64<<10)
+		return &b
+	},
+}
+
+// content inspects e in a single streaming pass with a pooled 64 KiB buffer:
+// no seek, no second read, no per-file buffer allocation.
 func content(e *fsx.Entry) *fsx.Peek {
-	f, err := regfile.Open(e.Path)
+	bp := readBufPool.Get().(*[]byte)
+	buf := *bp
+	defer readBufPool.Put(bp)
+
+	var (
+		first   = true
+		isELF   bool
+		elfPeek *fsx.Peek
+		isBin   bool
+		tooBig  bool
+		shebang string
+		lines   int
+		last    byte
+		anyByte bool
+	)
+
+	_, err := regfile.Stream(e.Path, buf, func(chunk []byte) bool {
+		if first {
+			first = false
+			if bytes.HasPrefix(chunk, []byte("\x7fELF")) {
+				isELF = true
+				elfPeek = parseELF(chunk, e.Path)
+				return false
+			}
+			head := chunk[:min(len(chunk), sniffSize)]
+			if bytes.IndexByte(head, 0) >= 0 {
+				isBin = true
+				return false
+			}
+			if e.Size > 64<<20 {
+				tooBig = true
+				return false
+			}
+			if bytes.HasPrefix(head, []byte("#!")) {
+				sb, _, _ := bytes.Cut(head[2:], []byte("\n"))
+				fields := strings.Fields(string(sb))
+				if len(fields) > 0 {
+					interp := filepath.Base(fields[0])
+					if interp == "env" && len(fields) > 1 {
+						interp = fields[len(fields)-1]
+					}
+					shebang = interp
+				}
+			}
+		}
+		anyByte = true
+		lines += bytes.Count(chunk, []byte{'\n'})
+		last = chunk[len(chunk)-1]
+		return true
+	})
 	if err != nil {
 		return &fsx.Peek{Text: "no access", Color: theme.Red}
 	}
-	defer f.Close()
-	head := make([]byte, sniffSize)
-	n, _ := io.ReadFull(f, head)
-	head = head[:n]
-
-	if bytes.HasPrefix(head, []byte("\x7fELF")) {
-		return elfInfo(e.Path)
+	if isELF {
+		return elfPeek
 	}
-	if bytes.IndexByte(head, 0) >= 0 {
+	if isBin {
 		return plain("binary")
 	}
-	if e.Size > 64<<20 {
+	if tooBig {
 		return plain("text")
 	}
-	f.Seek(0, 0)
-	lines := 0
-	br := bufio.NewReaderSize(f, 64<<10)
-	buf := make([]byte, 64<<10)
-	var last byte
-	for {
-		m, err := br.Read(buf)
-		lines += bytes.Count(buf[:m], []byte{'\n'})
-		if m > 0 {
-			last = buf[m-1]
-		}
-		if err != nil {
-			break
-		}
-	}
-	if last != '\n' {
+	if !anyByte || last != '\n' {
 		lines++
 	}
 	text := plural(lines, "line")
-	if bytes.HasPrefix(head, []byte("#!")) {
-		shebang, _, _ := bytes.Cut(head[2:], []byte("\n"))
-		fields := strings.Fields(string(shebang))
-		if len(fields) > 0 {
-			interp := filepath.Base(fields[0])
-			if interp == "env" && len(fields) > 1 {
-				interp = fields[len(fields)-1]
-			}
-			text = interp + " script · " + text
-		}
+	if shebang != "" {
+		text = shebang + " script · " + text
 	}
 	return plain(text)
 }
@@ -177,38 +205,127 @@ func zipCount(path string) (int, error) {
 	return len(r.File), nil
 }
 
+// elfInfo reads just the ELF header + program headers (no debug/elf or
+// debug/dwarf import, avoiding ~515 KiB of startup init allocations).
 func elfInfo(path string) *fsx.Peek {
-	file, err := regfile.Open(path)
+	bp := readBufPool.Get().(*[]byte)
+	defer readBufPool.Put(bp)
+	data, err := regfile.ReadInto(path, (*bp)[:0], 64<<10)
 	if err != nil {
 		return plain("ELF binary")
 	}
-	defer file.Close()
-	f, err := elf.NewFile(file)
-	if err != nil {
+	return parseELF(data, path)
+}
+
+func parseELF(data []byte, path string) *fsx.Peek {
+	if len(data) < 52 || !bytes.HasPrefix(data, []byte("\x7fELF")) {
 		return plain("ELF binary")
 	}
+	class := data[4] // 1 = 32-bit, 2 = 64-bit
+	var bo binary.ByteOrder
+	switch data[5] {
+	case 1:
+		bo = binary.LittleEndian
+	case 2:
+		bo = binary.BigEndian
+	default:
+		return plain("ELF binary")
+	}
+
+	eType := bo.Uint16(data[16:18])
+	eMachine := bo.Uint16(data[18:20])
+
+	var phoff uint64
+	var phentsize, phnum uint16
+	switch class {
+	case 1: // ELF32
+		phoff = uint64(bo.Uint32(data[28:32]))
+		phentsize = bo.Uint16(data[42:44])
+		phnum = bo.Uint16(data[44:46])
+	case 2: // ELF64
+		if len(data) < 64 {
+			return plain("ELF binary")
+		}
+		phoff = bo.Uint64(data[32:40])
+		phentsize = bo.Uint16(data[54:56])
+		phnum = bo.Uint16(data[56:58])
+	default:
+		return plain("ELF binary")
+	}
+
+	// PT_INTERP (p_type == 3) tells us whether the binary has a dynamic interpreter.
+	hasInterp := false
+	if phnum > 0 && phentsize >= 4 {
+		phEnd := phoff + uint64(phnum)*uint64(phentsize)
+		if phEnd <= uint64(len(data)) {
+			for i := range int(phnum) {
+				off := int(phoff) + i*int(phentsize)
+				if bo.Uint32(data[off:off+4]) == 3 { // PT_INTERP
+					hasInterp = true
+					break
+				}
+			}
+		} else if path != "" && phEnd < 1<<20 {
+			// Rare: program headers past 64 KiB
+			if full, err := regfile.Read(path, int64(phEnd)); err == nil && uint64(len(full)) >= phEnd {
+				for i := range int(phnum) {
+					off := int(phoff) + i*int(phentsize)
+					if bo.Uint32(full[off:off+4]) == 3 {
+						hasInterp = true
+						break
+					}
+				}
+			}
+		}
+	}
+
 	kind := "binary"
-	switch f.Type {
-	case elf.ET_DYN:
+	switch eType {
+	case 3: // ET_DYN
 		kind = "executable"
-		if f.Section(".interp") == nil {
+		if !hasInterp {
 			kind = "shared lib"
 		}
-	case elf.ET_EXEC:
+	case 2: // ET_EXEC
 		kind = "executable"
-	case elf.ET_REL:
+	case 1: // ET_REL
 		kind = "object"
 	}
-	arch := strings.TrimPrefix(f.Machine.String(), "EM_")
-	arch = strings.ToLower(strings.ReplaceAll(arch, "_", "-"))
-	if arch == "x86-64" {
-		arch = "x86_64"
-	}
+	arch := elfMachineName(eMachine)
 	static := ""
-	if kind == "executable" && f.Section(".interp") == nil {
+	if kind == "executable" && !hasInterp {
 		static = " · static"
 	}
 	return &fsx.Peek{Text: "ELF " + arch + " " + kind + static, Color: theme.Green}
+}
+
+func elfMachineName(m uint16) string {
+	switch m {
+	case 3:
+		return "386"
+	case 8:
+		return "mips"
+	case 20:
+		return "ppc"
+	case 21:
+		return "ppc64"
+	case 22:
+		return "s390"
+	case 40:
+		return "arm"
+	case 62:
+		return "x86_64"
+	case 183:
+		return "aarch64"
+	case 243:
+		return "riscv"
+	case 247:
+		return "bpf"
+	case 258:
+		return "loongarch"
+	default:
+		return fmt.Sprintf("machine(%d)", m)
+	}
 }
 
 func tarCount(path string, gz bool) (int, error) {
@@ -229,35 +346,71 @@ func tarCount(path string, gz bool) (int, error) {
 		defer zr.Close()
 		r = zr
 	}
-	tr := tar.NewReader(r)
+	var hdr [512]byte
 	n := 0
 	for {
-		h, err := tr.Next()
-		if err == io.EOF {
+		_, err := io.ReadFull(r, hdr[:])
+		if err == io.EOF || err == io.ErrUnexpectedEOF {
 			return n, nil
 		}
 		if err != nil {
 			return n, err
 		}
-		if h.Typeflag != tar.TypeDir {
+		allZero := true
+		for _, b := range hdr {
+			if b != 0 {
+				allZero = false
+				break
+			}
+		}
+		if allZero {
+			return n, nil
+		}
+		size, ok := parseTarSize(hdr[124:136])
+		if !ok || size < 0 {
+			return n, errors.New("bad tar header")
+		}
+		tf := hdr[156]
+		if tf != '5' && tf != 'x' && tf != 'g' && tf != 'L' && tf != 'K' {
 			n++
+		}
+		if pad := (size + 511) &^ 511; pad > 0 {
+			if _, err := io.CopyN(io.Discard, r, pad); err != nil {
+				return n, err
+			}
 		}
 	}
 }
 
-var pageRe = regexp.MustCompile(`/Type\s*/Page[^s]`)
+func parseTarSize(b []byte) (int64, bool) {
+	if len(b) > 0 && b[0]&0x80 != 0 {
+		var n int64
+		for _, c := range b[1:] {
+			n = (n << 8) | int64(c)
+		}
+		return n, true
+	}
+	if i := bytes.IndexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	s := strings.TrimSpace(string(b))
+	if s == "" {
+		return 0, true
+	}
+	n, err := strconv.ParseInt(s, 8, 64)
+	return n, err == nil
+}
+
+var pageRe = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`/Type\s*/Page[^s]`)
+})
 
 func pdfPages(path string) int {
-	f, err := regfile.Open(path)
+	b, err := regfile.Read(path, 32<<20)
 	if err != nil {
 		return 0
 	}
-	defer f.Close()
-	b, err := io.ReadAll(io.LimitReader(f, 32<<20))
-	if err != nil {
-		return 0
-	}
-	return len(pageRe.FindAllIndex(b, -1))
+	return len(pageRe().FindAllIndex(b, -1))
 }
 
 var (

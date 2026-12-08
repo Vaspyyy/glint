@@ -18,11 +18,13 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/term"
 
 	"github.com/Vaspyyy/glint/internal/fsx"
 	"github.com/Vaspyyy/glint/internal/git"
+	"github.com/Vaspyyy/glint/internal/img"
 	"github.com/Vaspyyy/glint/internal/render"
 	"github.com/Vaspyyy/glint/internal/textw"
 	"github.com/Vaspyyy/glint/internal/theme"
@@ -43,9 +45,15 @@ const (
 	modeMap
 )
 
+type previewData struct {
+	lines    []string
+	kittySeq string // non-empty when image preview uses kitty graphics protocol
+	kittyRow int    // 0-based row offset within preview pane
+}
+
 type previewResult struct {
-	key   string
-	lines []string
+	key  string
+	data previewData
 }
 
 type model struct {
@@ -69,9 +77,17 @@ type model struct {
 	selected  map[string]bool
 	memory    map[string]string // dir → name the cursor was on
 
-	cache    map[string][]string
+	cache    map[string]previewData
 	pending  map[string]bool
 	previews chan previewResult
+	hasKitty bool
+	lastKKey string
+
+	loadGen    int
+	hintsCache string
+	titleDir   string
+	titleRepo  *git.Repo
+	titleCache string
 
 	w, h      int
 	msg       string
@@ -100,8 +116,15 @@ func Run(opt Options) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	enter := func() { tty.WriteString("\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h") }
-	leave := func() { tty.WriteString("\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l") }
+	hasKitty := img.KittySupported()
+	enterSeq := "\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1006h"
+	leaveSeq := "\x1b[?1000l\x1b[?1006l\x1b[?25h\x1b[?1049l"
+	if hasKitty {
+		enterSeq += "\x1b[>1u"
+		leaveSeq = "\x1b[<u" + leaveSeq
+	}
+	enter := func() { tty.WriteString(enterSeq) }
+	leave := func() { tty.WriteString(leaveSeq) }
 	enter()
 	defer func() {
 		leave()
@@ -114,9 +137,10 @@ func Run(opt Options) (string, error) {
 		p: opt.Painter, r: render.New(cfg), now: time.Now(),
 		hidden: opt.Hidden, sortKey: opt.SortKey,
 		selected: map[string]bool{}, memory: map[string]string{},
-		cache: map[string][]string{}, pending: map[string]bool{},
+		cache: map[string]previewData{}, pending: map[string]bool{},
 		previews: make(chan previewResult, 8),
 		events:   make(chan func(), 16),
+		hasKitty: hasKitty,
 	}
 	if m.sortKey == "" || m.sortKey == "none" {
 		m.sortKey = "name"
@@ -155,7 +179,7 @@ func Run(opt Options) (string, error) {
 		case fn := <-m.events:
 			fn()
 		case res := <-m.previews:
-			m.cache[res.key] = res.lines
+			m.cache[res.key] = res.data
 			delete(m.pending, res.key)
 		case <-winch:
 			m.resize(fd)
@@ -184,12 +208,9 @@ func btoi(b bool) int {
 func (m *model) load(dir, focus string) {
 	es, err := fsx.ReadDir(dir, fsx.Options{Hidden: btoi(m.hidden)})
 	m.dir, m.err = dir, err
-	m.repo, _ = git.Open(dir)
-	if m.repo != nil {
-		for _, e := range es {
-			e.Git = m.repo.Status(e.Abs)
-		}
-	}
+	m.repo = nil
+	m.loadGen++
+	gen := m.loadGen
 	fsx.Sort(es, m.sortKey, m.reverse, "first")
 	m.all = es
 	remember(dir)
@@ -203,6 +224,23 @@ func (m *model) load(dir, focus string) {
 		if m.all[idx].Name == focus {
 			m.cursor = i
 		}
+	}
+	if err == nil && m.events != nil {
+		go func() {
+			repo, _ := git.Open(dir)
+			if repo == nil {
+				return
+			}
+			m.events <- func() {
+				if m.loadGen != gen || m.dir != dir {
+					return
+				}
+				m.repo = repo
+				for _, e := range m.all {
+					e.Git = repo.Status(e.Abs)
+				}
+			}
+		}()
 	}
 }
 
@@ -580,8 +618,13 @@ func (m *model) frame() string {
 	pw := m.w - lw - 3
 	body := max(1, m.h-3)
 
-	// header
-	title := " " + m.r.Title(&fsx.Entry{Abs: m.dir}, m.repo)
+	// header (cached per dir+repo so gradient isn't rebuilt every keypress)
+	if m.titleCache == "" || m.titleDir != m.dir || m.titleRepo != m.repo {
+		m.titleDir = m.dir
+		m.titleRepo = m.repo
+		m.titleCache = " " + m.r.Title(&fsx.Entry{Abs: m.dir}, m.repo)
+	}
+	title := m.titleCache
 	count := fmt.Sprintf("%d/%d ", min(m.cursor+1, len(m.view)), len(m.view))
 	if len(m.selected) > 0 {
 		count = m.p.Fg(theme.Pink).Render(fmt.Sprintf("%d selected  ", len(m.selected))) + faint.Render(count)
@@ -604,21 +647,33 @@ func (m *model) frame() string {
 	}
 
 	var right []string
+	var kittySeq string
+	var kittyRow int
+	var curKey string
 	if cur := m.current(); cur != nil && pw > 10 {
 		key := fmt.Sprintf("%s|%d|%d|%v|%s", cur.Abs, pw, body, m.hidden, cur.ModTime)
-		if lines, ok := m.cache[key]; ok {
-			right = lines
+		curKey = key
+		if data, ok := m.cache[key]; ok {
+			right = data.lines
+			kittySeq, kittyRow = data.kittySeq, data.kittyRow
 		} else {
 			if !m.pending[key] {
 				m.pending[key] = true
 				e := cur
 				go func() {
 					defer func() { recover() }()
-					m.previews <- previewResult{key, m.preview(e, pw, body)}
+					m.previews <- previewResult{key, m.previewPane(e, pw, body)}
 				}()
 			}
 			right = []string{m.r.Name(cur, true), faint.Italic().Render("loading…")}
 		}
+	}
+	if m.picker != nil || m.help {
+		kittySeq = ""
+	}
+	if m.hasKitty && m.lastKKey != "" && (kittySeq == "" || curKey != m.lastKKey) {
+		b.WriteString(img.KittyDelete)
+		m.lastKKey = ""
 	}
 
 	for row := range body {
@@ -670,6 +725,11 @@ func (m *model) frame() string {
 	if m.help {
 		b.WriteString(m.helpOverlay())
 	}
+	if kittySeq != "" && m.w >= 60 && m.lastKKey != curKey {
+		// Position cursor at top-left of preview body (1-based: header=2 rows, sep=lw+4 col)
+		fmt.Fprintf(&b, "\x1b[%d;%dH%s", 3+kittyRow, lw+4, kittySeq)
+		m.lastKKey = curKey
+	}
 	b.WriteString("\x1b[?2026l")
 	return b.String()
 }
@@ -677,6 +737,9 @@ func (m *model) frame() string {
 func spaces(n int) string { return strings.Repeat(" ", max(0, n)) }
 
 func (m *model) hints() string {
+	if m.hintsCache != "" {
+		return m.hintsCache
+	}
 	k := m.p.Fg(theme.Blue)
 	d := m.p.Fg(theme.Faint)
 	var parts []string
@@ -684,7 +747,8 @@ func (m *model) hints() string {
 		{"space", "select"}, {"r", "rename"}, {"d", "trash"}, {"c/x/p", "copy/cut/paste"}, {"e", "edit"}, {"q", "quit"}, {"?", "help"}} {
 		parts = append(parts, k.Render(h[0])+" "+d.Render(h[1]))
 	}
-	return " " + strings.Join(parts, d.Render("  "))
+	m.hintsCache = " " + strings.Join(parts, d.Render("  "))
+	return m.hintsCache
 }
 
 func (m *model) row(e *fsx.Entry, cursor bool, w int) string {
@@ -725,8 +789,21 @@ func gitShort(p *theme.Painter, s git.Status) string {
 	if c == ' ' || c == 0 {
 		c = s.Y
 	}
-	slot := map[byte]theme.Slot{'M': theme.Yellow, 'A': theme.Green, 'D': theme.Red, '?': theme.Teal, '!': theme.Faint, 'R': theme.Purple}[c]
-	if slot == 0 {
+	var slot theme.Slot
+	switch c {
+	case 'M':
+		slot = theme.Yellow
+	case 'A':
+		slot = theme.Green
+	case 'D':
+		slot = theme.Red
+	case '?':
+		slot = theme.Teal
+	case '!':
+		slot = theme.Faint
+	case 'R':
+		slot = theme.Purple
+	default:
 		slot = theme.Yellow
 	}
 	return p.Fg(slot).Render(string(c))
@@ -899,24 +976,15 @@ func parseKey(b []byte) (key, int) {
 			if end >= len(b) {
 				return key{}, len(b)
 			}
+			if b[end] == 'u' { // Kitty keyboard protocol: ESC [ codepoint[;mod] u
+				return parseKittyKey(string(b[2:end])), end + 1
+			}
 			seq := string(b[2 : end+1])
-			names := map[string]string{"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
-				"1~": "home", "4~": "end", "5~": "pgup", "6~": "pgdown", "3~": "delete", "Z": "shift+tab", "Q": "f2", "12~": "f2"}
-			return key{name: names[seq]}, end + 1
+			return key{name: csiKeyNames[seq]}, end + 1
 		}
 		return key{name: "alt+" + string(b[1])}, 2
 	}
 	switch c {
-	case 0x03:
-		return key{name: "ctrl+c"}, 1
-	case 0x04:
-		return key{name: "ctrl+d"}, 1
-	case 0x15:
-		return key{name: "ctrl+u"}, 1
-	case 0x06:
-		return key{name: "ctrl+f"}, 1
-	case 0x10:
-		return key{name: "ctrl+p"}, 1
 	case '\r', '\n':
 		return key{name: "enter"}, 1
 	case 0x7f, 0x08:
@@ -924,13 +992,76 @@ func parseKey(b []byte) (key, int) {
 	case '\t':
 		return key{name: "tab"}, 1
 	}
+	if c >= 0x01 && c <= 0x1a {
+		return key{name: "ctrl+" + string('a'+c-1)}, 1
+	}
 	if c < 0x20 {
 		return key{}, 1
 	}
-	r := []rune(string(b))
-	if len(r) == 0 {
+	r, sz := utf8.DecodeRune(b)
+	if r == utf8.RuneError && sz == 0 {
 		return key{}, 1
 	}
-	s := string(r[0])
-	return key{name: s, text: s}, len(s)
+	s := string(b[:sz])
+	return key{name: s, text: s}, sz
+}
+
+var csiKeyNames = map[string]string{
+	"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
+	"1~": "home", "4~": "end", "5~": "pgup", "6~": "pgdown", "3~": "delete",
+	"Z": "shift+tab", "Q": "f2", "12~": "f2",
+}
+
+// parseKittyKey decodes CSI u sequences (Kitty keyboard protocol level 1+).
+func parseKittyKey(params string) key {
+	codeStr, modStr, _ := strings.Cut(params, ";")
+	// Strip shifted/alternate sub-parameters (codepoint:shifted:base)
+	if cpPart, _, ok := strings.Cut(codeStr, ":"); ok {
+		codeStr = cpPart
+	}
+	cp, err := strconv.Atoi(codeStr)
+	if err != nil || cp <= 0 {
+		return key{}
+	}
+	modBits := 0
+	if modStr != "" {
+		if mPart, _, ok := strings.Cut(modStr, ":"); ok {
+			modStr = mPart
+		}
+		if m, err := strconv.Atoi(modStr); err == nil && m > 0 {
+			modBits = m - 1
+		}
+	}
+	shift := modBits&1 != 0
+	alt := modBits&2 != 0
+	ctrl := modBits&4 != 0
+
+	switch cp {
+	case 27:
+		return key{name: "esc"}
+	case 13:
+		return key{name: "enter"}
+	case 9:
+		if shift {
+			return key{name: "shift+tab"}
+		}
+		return key{name: "tab"}
+	case 127, 8:
+		return key{name: "backspace"}
+	}
+	r := rune(cp)
+	if ctrl {
+		if r >= 'A' && r <= 'Z' {
+			r = r - 'A' + 'a'
+		}
+		return key{name: "ctrl+" + string(r)}
+	}
+	if alt {
+		return key{name: "alt+" + string(r)}
+	}
+	if shift && r >= 'a' && r <= 'z' {
+		r = r - 'a' + 'A'
+	}
+	s := string(r)
+	return key{name: s, text: s}
 }

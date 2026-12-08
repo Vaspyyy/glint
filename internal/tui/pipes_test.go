@@ -14,7 +14,6 @@ import (
 	"github.com/Vaspyyy/glint/internal/regfile/pipetest"
 	"github.com/Vaspyyy/glint/internal/render"
 	"github.com/Vaspyyy/glint/internal/theme"
-	"github.com/muesli/termenv"
 )
 
 func TestPreviewsLeavePipesAlone(t *testing.T) {
@@ -66,7 +65,7 @@ func TestPreviewOfALink(t *testing.T) {
 	if err := os.Symlink("notes.txt", filepath.Join(dir, "link.txt")); err != nil {
 		t.Fatal(err)
 	}
-	p := theme.NewPainter(termenv.Ascii, theme.Palettes["catppuccin"])
+	p := theme.NewPainter(theme.Ascii, theme.Palettes["catppuccin"])
 	m := &model{p: p, r: render.New(render.Config{Painter: p}), now: time.Now()}
 	for name, want := range map[string]bool{"notes.txt": true, "link.txt": false} {
 		e, err := fsx.Stat(filepath.Join(dir, name), fsx.Options{})
@@ -83,7 +82,7 @@ func TestPreviewOfALink(t *testing.T) {
 // is the two lines about it, with no archive list, image or error below.
 func TestPreviewOfAPipe(t *testing.T) {
 	dir := t.TempDir()
-	p := theme.NewPainter(termenv.Ascii, theme.Palettes["catppuccin"])
+	p := theme.NewPainter(theme.Ascii, theme.Palettes["catppuccin"])
 	m := &model{p: p, r: render.New(render.Config{Painter: p}), now: time.Now()}
 	for _, ext := range []string{".zip", ".tar", ".png", ".txt"} {
 		for _, path := range pipetest.Both(t, dir, ext) {

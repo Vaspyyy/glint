@@ -4,6 +4,7 @@ package icons
 import (
 	"io/fs"
 	"strings"
+	"sync"
 
 	"github.com/Vaspyyy/glint/internal/theme"
 )
@@ -73,7 +74,7 @@ func Lookup(in Info) (Icon, Kind) {
 	x, found := names[lower]
 	if !found {
 		if ext := extOf(lower); ext != "" {
-			x, found = exts[ext]
+			x, found = extMap()[ext]
 		}
 	}
 	if !found && strings.HasSuffix(lower, "~") {
@@ -158,74 +159,82 @@ var names = map[string]def{
 	".profile":           d("\uf489", theme.Green, Config),
 }
 
-var exts = func() map[string]def {
-	m := map[string]def{}
-	add := func(x def, list ...string) {
-		for _, e := range list {
-			m[e] = x
+var (
+	extsOnce sync.Once
+	extsData map[string]def
+)
+
+func extMap() map[string]def {
+	extsOnce.Do(func() {
+		m := make(map[string]def, 160)
+		add := func(x def, list ...string) {
+			for _, e := range list {
+				m[e] = x
+			}
 		}
-	}
-	// code
-	add(d("\ue627", theme.Cyan, Code), "go")
-	add(d("\ue7a8", theme.Orange, Code), "rs")
-	add(d("\ue73c", theme.Yellow, Code), "py", "pyi")
-	add(d("\ue74e", theme.Yellow, Code), "js", "mjs", "cjs")
-	add(d("\ue628", theme.Blue, Code), "ts", "mts", "cts")
-	add(d("\ue7ba", theme.Cyan, Code), "jsx", "tsx")
-	add(d("\ue738", theme.Red, Code), "java")
-	add(d("\ue634", theme.Purple, Code), "kt", "kts")
-	add(d("\ue61e", theme.Blue, Code), "c")
-	add(d("\ue61d", theme.Blue, Code), "cpp", "cc", "cxx", "c++", "hpp", "hh")
-	add(d("\uf0fd", theme.Purple, Code), "h")
-	add(d("\U000f031b", theme.Purple, Code), "cs")
-	add(d("\ue739", theme.Red, Code), "rb")
-	add(d("\ue73d", theme.Purple, Code), "php")
-	add(d("\ue620", theme.Blue, Code), "lua")
-	add(d("\uf489", theme.Green, Code), "sh", "bash", "zsh", "fish", "nu")
-	add(d("\ue755", theme.Orange, Code), "swift")
-	add(d("\ue777", theme.Purple, Code), "hs")
-	add(d("\ue62d", theme.Purple, Code), "ex", "exs")
-	add(d("\ue6a9", theme.Orange, Code), "zig")
-	add(d("\uf0e7", theme.Orange, Code), "rig")
-	add(d("\ue798", theme.Cyan, Code), "dart")
-	add(d("\U000f0844", theme.Green, Code), "vue")
-	add(d("\ue697", theme.Orange, Code), "svelte")
-	add(d("\ue736", theme.Orange, Code), "html", "htm")
-	add(d("\ue749", theme.Blue, Code), "css")
-	add(d("\ue603", theme.Pink, Code), "scss", "sass")
-	add(d("\ue62b", theme.Green, Code), "vim")
-	add(d("\uf313", theme.Blue, Code), "nix")
-	add(d("\uf1c0", theme.Yellow, Code), "sql")
-	add(d("\ue73c", theme.Orange, Code), "ipynb")
-	// config & data
-	add(d("\ue60b", theme.Yellow, Config), "json", "jsonc", "json5")
-	add(d("\ue615", theme.Purple, Config), "yaml", "yml")
-	add(d("\ue615", theme.Orange, Config), "toml", "ini", "conf", "cfg", "env")
-	add(d("\U000f05c0", theme.Orange, Config), "xml")
-	add(d("\uf1c0", theme.Yellow, Config), "db", "sqlite", "sqlite3")
-	add(d("\uf084", theme.Yellow, Config), "pem", "key", "crt", "pub", "gpg", "asc")
-	add(d("\uf023", theme.Faint, Temp), "lock")
-	add(d("\uf15b", theme.Faint, Temp), "bak", "tmp", "swp", "orig", "pyc", "o", "class")
-	// documents
-	add(d("\uf48a", theme.Blue, Document), "md", "markdown", "mdx")
-	add(d("\uf15c", theme.Text, Document), "txt", "rst", "org")
-	add(d("\uf15c", theme.Muted, Document), "log")
-	add(d("\uf1c1", theme.Red, Document), "pdf")
-	add(d("\uf1c2", theme.Blue, Document), "doc", "docx", "odt", "rtf")
-	add(d("\uf1c3", theme.Green, Document), "xls", "xlsx", "ods", "csv", "tsv")
-	add(d("\uf1c4", theme.Orange, Document), "ppt", "pptx", "odp")
-	add(d("\uf02d", theme.Purple, Document), "epub", "mobi")
-	add(d("\uf440", theme.Green, Document), "diff", "patch")
-	// media
-	add(d("\uf1c5", theme.Pink, Image), "png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff", "ico", "heic", "avif", "psd", "xcf")
-	add(d("\U000f0721", theme.Orange, Image), "svg")
-	add(d("\uf03d", theme.Purple, Video), "mp4", "mkv", "webm", "mov", "avi", "flv", "m4v", "wmv")
-	add(d("\uf001", theme.Teal, Audio), "mp3", "flac", "wav", "ogg", "m4a", "opus", "aac", "mid")
-	add(d("\uf031", theme.Subtle, File), "ttf", "otf", "woff", "woff2")
-	// archives & binaries
-	add(d("\uf410", theme.Red, Archive), "zip", "tar", "gz", "tgz", "xz", "bz2", "zst", "7z", "rar", "lz4")
-	add(d("\uf487", theme.Orange, Archive), "deb", "rpm", "pkg", "apk", "jar", "whl", "appimage", "flatpak")
-	add(d("\uf0a0", theme.Muted, Archive), "iso", "img", "qcow2")
-	add(d("\uf471", theme.Muted, File), "exe", "dll", "so", "a", "dylib", "wasm", "bin")
-	return m
-}()
+		// code
+		add(d("\ue627", theme.Cyan, Code), "go")
+		add(d("\ue7a8", theme.Orange, Code), "rs")
+		add(d("\ue73c", theme.Yellow, Code), "py", "pyi")
+		add(d("\ue74e", theme.Yellow, Code), "js", "mjs", "cjs")
+		add(d("\ue628", theme.Blue, Code), "ts", "mts", "cts")
+		add(d("\ue7ba", theme.Cyan, Code), "jsx", "tsx")
+		add(d("\ue738", theme.Red, Code), "java")
+		add(d("\ue634", theme.Purple, Code), "kt", "kts")
+		add(d("\ue61e", theme.Blue, Code), "c")
+		add(d("\ue61d", theme.Blue, Code), "cpp", "cc", "cxx", "c++", "hpp", "hh")
+		add(d("\uf0fd", theme.Purple, Code), "h")
+		add(d("\U000f031b", theme.Purple, Code), "cs")
+		add(d("\ue739", theme.Red, Code), "rb")
+		add(d("\ue73d", theme.Purple, Code), "php")
+		add(d("\ue620", theme.Blue, Code), "lua")
+		add(d("\uf489", theme.Green, Code), "sh", "bash", "zsh", "fish", "nu")
+		add(d("\ue755", theme.Orange, Code), "swift")
+		add(d("\ue777", theme.Purple, Code), "hs")
+		add(d("\ue62d", theme.Purple, Code), "ex", "exs")
+		add(d("\ue6a9", theme.Orange, Code), "zig")
+		add(d("\uf0e7", theme.Orange, Code), "rig")
+		add(d("\ue798", theme.Cyan, Code), "dart")
+		add(d("\U000f0844", theme.Green, Code), "vue")
+		add(d("\ue697", theme.Orange, Code), "svelte")
+		add(d("\ue736", theme.Orange, Code), "html", "htm")
+		add(d("\ue749", theme.Blue, Code), "css")
+		add(d("\ue603", theme.Pink, Code), "scss", "sass")
+		add(d("\ue62b", theme.Green, Code), "vim")
+		add(d("\uf313", theme.Blue, Code), "nix")
+		add(d("\uf1c0", theme.Yellow, Code), "sql")
+		add(d("\ue73c", theme.Orange, Code), "ipynb")
+		// config & data
+		add(d("\ue60b", theme.Yellow, Config), "json", "jsonc", "json5")
+		add(d("\ue615", theme.Purple, Config), "yaml", "yml")
+		add(d("\ue615", theme.Orange, Config), "toml", "ini", "conf", "cfg", "env")
+		add(d("\U000f05c0", theme.Orange, Config), "xml")
+		add(d("\uf1c0", theme.Yellow, Config), "db", "sqlite", "sqlite3")
+		add(d("\uf084", theme.Yellow, Config), "pem", "key", "crt", "pub", "gpg", "asc")
+		add(d("\uf023", theme.Faint, Temp), "lock")
+		add(d("\uf15b", theme.Faint, Temp), "bak", "tmp", "swp", "orig", "pyc", "o", "class")
+		// documents
+		add(d("\uf48a", theme.Blue, Document), "md", "markdown", "mdx")
+		add(d("\uf15c", theme.Text, Document), "txt", "rst", "org")
+		add(d("\uf15c", theme.Muted, Document), "log")
+		add(d("\uf1c1", theme.Red, Document), "pdf")
+		add(d("\uf1c2", theme.Blue, Document), "doc", "docx", "odt", "rtf")
+		add(d("\uf1c3", theme.Green, Document), "xls", "xlsx", "ods", "csv", "tsv")
+		add(d("\uf1c4", theme.Orange, Document), "ppt", "pptx", "odp")
+		add(d("\uf02d", theme.Purple, Document), "epub", "mobi")
+		add(d("\uf440", theme.Green, Document), "diff", "patch")
+		// media
+		add(d("\uf1c5", theme.Pink, Image), "png", "jpg", "jpeg", "gif", "bmp", "webp", "tiff", "ico", "heic", "avif", "psd", "xcf")
+		add(d("\U000f0721", theme.Orange, Image), "svg")
+		add(d("\uf03d", theme.Purple, Video), "mp4", "mkv", "webm", "mov", "avi", "flv", "m4v", "wmv")
+		add(d("\uf001", theme.Teal, Audio), "mp3", "flac", "wav", "ogg", "m4a", "opus", "aac", "mid")
+		add(d("\uf031", theme.Subtle, File), "ttf", "otf", "woff", "woff2")
+		// archives & binaries
+		add(d("\uf410", theme.Red, Archive), "zip", "tar", "gz", "tgz", "xz", "bz2", "zst", "7z", "rar", "lz4")
+		add(d("\uf487", theme.Orange, Archive), "deb", "rpm", "pkg", "apk", "jar", "whl", "appimage", "flatpak")
+		add(d("\uf0a0", theme.Muted, Archive), "iso", "img", "qcow2")
+		add(d("\uf471", theme.Muted, File), "exe", "dll", "so", "a", "dylib", "wasm", "bin")
+		extsData = m
+	})
+	return extsData
+}

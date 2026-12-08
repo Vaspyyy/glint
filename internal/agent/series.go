@@ -1,7 +1,6 @@
 package agent
 
 import (
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -12,9 +11,41 @@ import (
 // base-3.txt, run1/ … run7/) cost many lines and tell an agent nothing the
 // first one doesn't. groupSeries folds them into a single node.
 
-var digitRun = regexp.MustCompile(`\d+`)
-
 const minSeries = 3
+
+func hasDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// replaceDigitRuns replaces contiguous ASCII digit runs with repl (or drops them if repl == 0).
+func replaceDigitRuns(s string, repl byte) string {
+	var buf [128]byte
+	out := buf[:0]
+	if len(s) > len(buf) {
+		out = make([]byte, 0, len(s))
+	}
+	inDigits := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			if !inDigits {
+				inDigits = true
+				if repl != 0 {
+					out = append(out, repl)
+				}
+			}
+		} else {
+			inDigits = false
+			out = append(out, c)
+		}
+	}
+	return string(out)
+}
 
 func groupSeries(n *node) {
 	if !n.dir || len(n.kids) < minSeries {
@@ -32,29 +63,40 @@ func groupSeries(n *node) {
 	}
 
 	// files: same name once digit runs are wildcarded
-	fileGroups := map[string][]*node{}
+	var fileGroups map[string][]*node
 	// dirs: same name once digits are dropped (ab, ab2, ab3 … are one family)
-	dirGroups := map[string][]*node{}
+	var dirGroups map[string][]*node
 	for _, k := range n.kids {
 		if k.series != nil || k.skipped || k.empty || k.sub {
 			continue
 		}
-		if !digitRun.MatchString(k.name) && !k.dir {
-			continue
-		}
 		if k.dir {
-			dirGroups[digitRun.ReplaceAllString(k.name, "")] = append(dirGroups[digitRun.ReplaceAllString(k.name, "")], k)
-		} else {
-			key := digitRun.ReplaceAllString(k.name, "#")
+			if dirGroups == nil {
+				dirGroups = map[string][]*node{}
+			}
+			key := k.name
+			if hasDigit(key) {
+				key = replaceDigitRuns(key, 0)
+			}
+			dirGroups[key] = append(dirGroups[key], k)
+		} else if hasDigit(k.name) {
+			if fileGroups == nil {
+				fileGroups = map[string][]*node{}
+			}
+			key := replaceDigitRuns(k.name, '#')
 			fileGroups[key] = append(fileGroups[key], k)
 		}
 	}
 
-	replace := map[*node]*node{} // first member → group node
-	drop := map[*node]bool{}
+	var replace map[*node]*node // first member → group node
+	var drop map[*node]bool
 	for key, g := range fileGroups {
 		if len(g) < minSeries {
 			continue
+		}
+		if replace == nil {
+			replace = map[*node]*node{}
+			drop = map[*node]bool{}
 		}
 		s := &node{name: seriesName(key, g), rel: g[0].rel, abs: g[0].abs, series: g, git: strongest(g)}
 		for _, m := range g {
@@ -68,14 +110,21 @@ func groupSeries(n *node) {
 		replace[g[0]] = s
 	}
 	for _, g := range dirGroups {
+		if len(g) < minSeries {
+			continue
+		}
 		withDigits := 0
 		for _, m := range g {
-			if digitRun.MatchString(m.name) {
+			if hasDigit(m.name) {
 				withDigits++
 			}
 		}
-		if len(g) < minSeries || withDigits < minSeries-1 {
+		if withDigits < minSeries-1 {
 			continue
+		}
+		if replace == nil {
+			replace = map[*node]*node{}
+			drop = map[*node]bool{}
 		}
 		// keep the first one as a normal, expandable folder; fold the rest
 		rest := g[1:]

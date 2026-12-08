@@ -3,39 +3,20 @@ package agent
 import (
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
-	"sync"
 	"time"
-)
 
-type usage struct {
-	name  string
-	dir   bool
-	size  int64
-	regen int64 // of which regenerable build output / caches
-	files int
-	kids  map[string]int64 // direct children of a top-level dir
-	big   map[string]int64 // entries of snapMin or more below it, by snapshot key
-}
+	"github.com/Vaspyyy/glint/internal/walk"
+)
 
 // folders whose contents a build or package manager can recreate
 var regenerable = map[string]bool{"target": true, "node_modules": true, ".godot": true, "build": true, "dist": true,
 	"__pycache__": true, ".gradle": true, ".next": true, ".nuxt": true, ".cache": true, "cargo-target": true,
 	".venv": true, "venv": true, ".mypy_cache": true, ".pytest_cache": true, ".ruff_cache": true, ".tox": true,
 	".parcel-cache": true, ".turbo": true, "out": false, ".kotlin": true, "obj": true, ".import": true}
-
-func isRegen(rel string) bool {
-	for _, part := range strings.Split(rel, "/") {
-		if regenerable[part] {
-			return true
-		}
-	}
-	return false
-}
 
 // DiskUsage prints where the space goes under each path: every top-level
 // entry with its share, and for the biggest ones their biggest children.
@@ -65,112 +46,30 @@ func diskUsage(w io.Writer, dir string, opt Options) error {
 		fmt.Fprintf(w, "%s — %s on disk (%s apparent)\n", abs, human(b), human(st.Size()))
 		return nil
 	}
-	ents, err := os.ReadDir(abs)
+
+	var ignoreFn func(string) bool
+	if len(opt.Ignore) > 0 {
+		ignoreFn = func(name string) bool {
+			return ignoredByGlob([]string{name}, opt.Ignore)
+		}
+	}
+	list, err := walk.DiskUsage(abs, walk.DUOptions{
+		RegenDirs: regenerable,
+		SnapMin:   snapMin,
+		TrackKids: true,
+		Ignore:    ignoreFn,
+	})
 	if err != nil {
 		return err
 	}
-	var seen sync.Map // hardlinked inodes already counted
-	list := make([]*usage, 0, len(ents))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 16)
-	for _, e := range ents {
-		if ignoredByGlob([]string{e.Name()}, opt.Ignore) {
-			continue
-		}
-		u := &usage{name: e.Name(), dir: e.IsDir(), kids: map[string]int64{}, big: map[string]int64{}}
-		list = append(list, u)
-		if !e.IsDir() {
-			if info, err := e.Info(); err == nil {
-				b, key, linked := onDisk(info)
-				if _, dup := seen.LoadOrStore(key, true); !linked || !dup {
-					u.size = b
-				}
-				u.files = 1
-			}
-			continue
-		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			base := filepath.Join(abs, u.name)
-			// Folder sizes for the snapshot: WalkDir goes depth first in
-			// lexical order, so the open folders form a stack, and a folder
-			// is complete once the walk reaches a path outside it.
-			type open struct {
-				key  string // snapshot key: path below abs, "/" at the end
-				size int64
-			}
-			var stack []open
-			closeTo := func(p string) {
-				for len(stack) > 0 {
-					top := stack[len(stack)-1]
-					if p != "" && strings.HasPrefix(p, top.key) {
-						return
-					}
-					stack = stack[:len(stack)-1]
-					if top.size >= snapMin || len(stack) == 0 {
-						u.big[top.key] = top.size
-					}
-					if len(stack) > 0 {
-						stack[len(stack)-1].size += top.size
-					}
-				}
-			}
-			defer closeTo("")
-			filepath.WalkDir(base, func(p string, d fs.DirEntry, err error) error {
-				if err != nil {
-					return nil
-				}
-				sk, _ := filepath.Rel(abs, p)
-				sk = filepath.ToSlash(sk)
-				if d.IsDir() {
-					sk += "/"
-					closeTo(sk)
-					stack = append(stack, open{key: sk})
-					return nil
-				}
-				closeTo(sk)
-				info, err := d.Info()
-				if err != nil {
-					return nil
-				}
-				b, key, linked := onDisk(info)
-				if linked {
-					if _, dup := seen.LoadOrStore(key, true); dup {
-						return nil // second name for the same data
-					}
-				}
-				u.size += b
-				u.files++
-				if len(stack) > 0 {
-					stack[len(stack)-1].size += b
-				}
-				if b >= snapMin {
-					u.big[sk] = b
-				}
-				rel, _ := filepath.Rel(base, p)
-				if isRegen(filepath.ToSlash(rel)) || regenerable[u.name] {
-					u.regen += b
-				}
-				first, _, _ := strings.Cut(filepath.ToSlash(rel), "/")
-				if first != filepath.ToSlash(rel) {
-					first += "/"
-				}
-				u.kids[first] += b
-				return nil
-			})
-		}()
-	}
-	wg.Wait()
+	walk.SortTops(list)
 
-	sort.Slice(list, func(i, j int) bool { return list[i].size > list[j].size })
-	var total int64
+	var total, regen int64
 	files := 0
 	for _, u := range list {
-		total += u.size
-		files += u.files
+		total += u.Size
+		regen += u.Regen
+		files += u.Files
 	}
 	pct := func(part, whole int64) string {
 		if whole == 0 {
@@ -182,10 +81,7 @@ func diskUsage(w io.Writer, dir string, opt Options) error {
 		}
 		return fmt.Sprintf("%.0f%%", v)
 	}
-	var regen int64
-	for _, u := range list {
-		regen += u.regen
-	}
+
 	fmt.Fprintf(w, "%s — %s on disk in %s %s (like du: allocated blocks, hardlinks counted once, ignored files included)\n", abs, human(total), count(files), plural(files, "file"))
 	if regen > 0 {
 		fmt.Fprintf(w, "regenerable build output and caches (target/, node_modules/, .godot/, build/, dist/, __pycache__/, ...): %s = %s of the total\n", human(regen), pct(regen, total))
@@ -195,14 +91,14 @@ func diskUsage(w io.Writer, dir string, opt Options) error {
 	if len(opt.Ignore) == 0 {
 		cur := &snapshot{Version: 1, Root: abs, Time: time.Now(), Total: total, Sizes: map[string]int64{}}
 		for _, u := range list {
-			for k, v := range u.big {
+			for k, v := range u.Big {
 				cur.Sizes[k] = v
 			}
-			key := u.name
-			if u.dir {
+			key := u.Name
+			if u.IsDir {
 				key += "/"
 			}
-			cur.Sizes[key] = u.size
+			cur.Sizes[key] = u.Size
 		}
 		prev, tooYoung := pickSnap(abs, opt.Since, cur.Time)
 		printDiff(w, prev, tooYoung, cur, opt.SinceRaw)
@@ -211,31 +107,31 @@ func diskUsage(w io.Writer, dir string, opt Options) error {
 	fmt.Fprintln(w)
 	shownN := min(len(list), 25)
 	for i, u := range list[:shownN] {
-		name := quote(u.name)
-		if u.dir {
+		name := quote(u.Name)
+		if u.IsDir {
 			name += "/"
 		}
-		line := fmt.Sprintf("%s %s %s", human(u.size), pct(u.size, total), name)
-		if u.dir {
-			line += fmt.Sprintf(" (%s %s", count(u.files), plural(u.files, "file"))
-			if u.regen > 0 && u.regen*10 >= u.size {
-				line += fmt.Sprintf("; %s regenerable", human(u.regen))
+		line := fmt.Sprintf("%s %s %s", human(u.Size), pct(u.Size, total), name)
+		if u.IsDir {
+			line += fmt.Sprintf(" (%s %s", count(u.Files), plural(u.Files, "file"))
+			if u.Regen > 0 && u.Regen*10 >= u.Size {
+				line += fmt.Sprintf("; %s regenerable", human(u.Regen))
 			}
 			line += ")"
 		}
-		if u.dir && i < 10 && len(u.kids) > 1 && u.size > total/50 {
+		if u.IsDir && i < 10 && len(u.Kids) > 1 && u.Size > total/50 {
 			type kv struct {
 				k string
 				v int64
 			}
 			var ks []kv
-			for k, v := range u.kids {
+			for k, v := range u.Kids {
 				ks = append(ks, kv{k, v})
 			}
 			sort.Slice(ks, func(a, b int) bool { return ks[a].v > ks[b].v })
 			var parts []string
 			for j, k := range ks {
-				if j == 4 || k.v < u.size/50 {
+				if j == 4 || k.v < u.Size/50 {
 					break
 				}
 				label := fmt.Sprintf("%s %s", quote(k.k), human(k.v))
@@ -253,7 +149,7 @@ func diskUsage(w io.Writer, dir string, opt Options) error {
 	if rest := list[shownN:]; len(rest) > 0 {
 		var sz int64
 		for _, u := range rest {
-			sz += u.size
+			sz += u.Size
 		}
 		fmt.Fprintf(w, "… +%d smaller entries, %s total\n", len(rest), human(sz))
 	}

@@ -76,6 +76,8 @@ func (a *app) watchLoop() int {
 	changes := 0
 	var debounce <-chan time.Time
 	var lastEvent string
+	var lastNotify time.Time
+	lumen := a.isLumen()
 
 	draw := func() {
 		var buf bytes.Buffer
@@ -123,6 +125,10 @@ func (a *app) watchLoop() int {
 		case <-debounce:
 			debounce = nil
 			draw()
+			if lumen && lastEvent != "" && time.Since(lastNotify) >= 10*time.Second {
+				lastNotify = time.Now()
+				fmt.Fprintf(out, "\x1b]777;notify;glint;%s changed (%d total)\x1b\\", lastEvent, changes)
+			}
 		case <-w.Errors:
 		}
 	}

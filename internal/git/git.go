@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 )
 
 // Status is a porcelain v1 XY pair: X = index, Y = worktree.
@@ -47,6 +48,7 @@ func merge(a, b Status) Status { return Status{pick(a.X, b.X), pick(a.Y, b.Y)} }
 
 type Repo struct {
 	Root          string
+	rootSlash     string // Root + "/" (cached to avoid filepath.Rel on every Status lookup)
 	Branch        string
 	Upstream      string
 	NoCommits     bool // fresh repo: branch has no commits yet
@@ -54,6 +56,26 @@ type Repo struct {
 
 	files map[string]Status // exact paths from git, relative to Root
 	dirs  map[string]Status // statuses aggregated onto parent directories
+}
+
+type gitPathCache struct {
+	pathEnv string
+	bin     string
+}
+
+var gitPathCached atomic.Pointer[gitPathCache]
+
+func gitPathOnce() string {
+	env := os.Getenv("PATH")
+	if c := gitPathCached.Load(); c != nil && c.pathEnv == env {
+		return c.bin
+	}
+	p, err := exec.LookPath("git")
+	if err != nil {
+		p = ""
+	}
+	gitPathCached.Store(&gitPathCache{pathEnv: env, bin: p})
+	return p
 }
 
 // FindRoot walks up from abs looking for a .git entry, without spawning git.
@@ -72,6 +94,17 @@ func FindRoot(abs string) string {
 
 // Open returns nil (and no error) when dir is not inside a git work tree.
 func Open(dir string) (*Repo, error) {
+	return openRepo(dir, true)
+}
+
+// OpenWhole opens the repository containing dir and queries status for the
+// whole work tree (avoiding a second git status call when both subdir and
+// repo-wide counts are needed).
+func OpenWhole(dir string) (*Repo, error) {
+	return openRepo(dir, false)
+}
+
+func openRepo(dir string, scoped bool) (*Repo, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return nil, err
@@ -80,17 +113,26 @@ func Open(dir string) (*Repo, error) {
 	if root == "" {
 		return nil, nil
 	}
-	if _, err := exec.LookPath("git"); err != nil {
+	gitBin := gitPathOnce()
+	if gitBin == "" {
 		return nil, nil
 	}
-	cmd := exec.Command("git", "-C", root, "status", "--porcelain=v1", "-z", "--branch",
-		"--ignored=matching", "--untracked-files=normal", "--", abs)
+	args := []string{"-C", root, "status", "--porcelain=v1", "-z", "--branch",
+		"--ignored=matching", "--untracked-files=normal"}
+	if scoped {
+		args = append(args, "--", abs)
+	}
+	cmd := exec.Command(gitBin, args...)
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
-	r := &Repo{Root: root, files: map[string]Status{}, dirs: map[string]Status{}}
+	rootSlash := root
+	if rootSlash != "" && rootSlash[len(rootSlash)-1] != '/' {
+		rootSlash += "/"
+	}
+	r := &Repo{Root: root, rootSlash: rootSlash, files: map[string]Status{}, dirs: map[string]Status{}}
 	r.parse(out)
 	return r, nil
 }
@@ -139,20 +181,40 @@ func (r *Repo) parseBranch(s string) {
 	}
 }
 
+// relPath returns abs relative to r.Root using fast string slicing (zero
+// filepath.Rel / filepath.Clean calls when abs is already clean).
+func (r *Repo) relPath(abs string) (string, bool) {
+	if abs == r.Root {
+		return ".", true
+	}
+	if strings.HasPrefix(abs, r.rootSlash) {
+		return abs[len(r.rootSlash):], true
+	}
+	rel, err := filepath.Rel(r.Root, abs)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return filepath.ToSlash(rel), true
+}
+
 // Status of an absolute path. Directories aggregate their contents, and paths
 // inside an untracked or ignored directory inherit that state.
 func (r *Repo) Status(abs string) Status {
-	rel, err := filepath.Rel(r.Root, abs)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+	rel, ok := r.relPath(abs)
+	if !ok {
 		return Status{}
 	}
-	rel = filepath.ToSlash(rel)
+	return r.StatusRel(rel)
+}
+
+// StatusRel returns the status of a repo-relative forward-slash path.
+func (r *Repo) StatusRel(rel string) Status {
 	s := r.files[rel]
 	if d, ok := r.dirs[rel]; ok {
 		s = merge(s, d)
 	}
 	if s.Clean() {
-		for p := path.Dir(rel); p != "."; p = path.Dir(p) {
+		for p := path.Dir(rel); p != "." && p != "/"; p = path.Dir(p) {
 			if a, ok := r.files[p]; ok && (a.Ignored() || a.Untracked()) {
 				return a
 			}
@@ -187,7 +249,10 @@ type Change struct {
 
 // relTo maps a repo-relative path to one relative to dirAbs ("" if outside).
 func (r *Repo) relTo(dirAbs, p string) string {
-	full := filepath.Join(r.Root, filepath.FromSlash(p))
+	if dirAbs == r.Root {
+		return p
+	}
+	full := r.rootSlash + p
 	rel, err := filepath.Rel(dirAbs, full)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
 		return ""

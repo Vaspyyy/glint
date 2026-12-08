@@ -13,8 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/muesli/termenv"
-	"github.com/spf13/pflag"
 	"golang.org/x/term"
 
 	"github.com/Vaspyyy/glint/internal/agent"
@@ -32,7 +30,7 @@ import (
 	"github.com/Vaspyyy/prism/report"
 )
 
-const version = "0.12.1"
+const version = "0.13.0"
 
 type options struct {
 	all                         int
@@ -72,10 +70,8 @@ type options struct {
 	help, version               bool
 }
 
-func newFlagSet(o *options) *pflag.FlagSet {
-	f := pflag.NewFlagSet("glint", pflag.ContinueOnError)
-	f.SortFlags = false
-	f.SetOutput(io.Discard)
+func newFlagSet(o *options) *flagSet {
+	f := newEmptyFlagSet()
 
 	f.BoolVarP(&o.long, "long", "l", false, "detailed table view")
 	f.BoolVarP(&o.oneline, "oneline", "1", false, "one entry per line")
@@ -132,7 +128,7 @@ func newFlagSet(o *options) *pflag.FlagSet {
 	f.StringVar(&o.color, "color", "auto", "colors: auto, always, never")
 	f.StringVar(&o.theme, "theme", "catppuccin", "palette: "+strings.Join(theme.Names(), ", ")+" or custom")
 	f.BoolVarP(&o.classify, "classify", "F", false, "append indicator (/ @ * | =)")
-	f.StringVar(&o.hyperlink, "hyperlink", "off", "clickable names (OSC 8): off, open, copy (a click copies the file)")
+	f.StringVar(&o.hyperlink, "hyperlink", "off", "clickable names (OSC 8): off, open, copy, auto")
 	f.Lookup("hyperlink").NoOptDefVal = "open"
 	f.BoolVar(&o.copy, "copy", false, "put the given files on the clipboard, ready to paste")
 
@@ -145,26 +141,15 @@ func newFlagSet(o *options) *pflag.FlagSet {
 	return f
 }
 
-// unknownFlag words pflag's "unknown flag: --x" and "unknown shorthand
-// flag: 'x' in -x" the way the other tools do: "unknown flag --x".
 func unknownFlag(err error) (string, bool) {
-	msg := err.Error()
-	if name, ok := strings.CutPrefix(msg, "unknown flag: "); ok {
-		return "unknown flag " + name, true
-	}
-	var c byte
-	var arg string
-	if n, _ := fmt.Sscanf(msg, "unknown shorthand flag: '%c' in %s", &c, &arg); n == 2 {
-		if arg == "-"+string(c) {
-			return "unknown flag " + arg, true
-		}
-		return fmt.Sprintf("unknown flag -%c in %s", c, arg), true
+	if ue, ok := err.(unknownFlagError); ok {
+		return ue.msg, true
 	}
 	return "", false
 }
 
 // hyperlinkModes are the values of --hyperlink: what a click on a name does.
-var hyperlinkModes = []string{"off", "open", "copy"}
+var hyperlinkModes = []string{"off", "open", "copy", "auto"}
 
 func oneOf(name, val string, allowed ...string) error {
 	if slices.Contains(allowed, val) {
@@ -194,7 +179,7 @@ func parseAge(s string) (time.Duration, error) {
 
 type app struct {
 	o       options
-	flags   *pflag.FlagSet
+	flags   *flagSet
 	painter *theme.Painter
 	isTTY   bool
 	since   time.Duration
@@ -215,6 +200,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	given := args
 	if env := os.Getenv("GLINT_OPTS"); env != "" {
 		args = append(strings.Fields(env), args...)
+	} else if len(args) > 0 && isVersionOnly(args) {
+		fmt.Fprintln(stdout, "glint", version)
+		return 0
 	}
 	// a bare --hyperlink means open, so its value has to follow an =. One
 	// types `--hyperlink copy` all the same, and that is not a file to list.
@@ -271,6 +259,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return die(err)
 	}
 	o := &a.o
+	if o.version && !o.help {
+		fmt.Fprintln(a.out, "glint", version)
+		return 0
+	}
 	jsonOut = o.json
 	if o.copy && !o.help && !o.version {
 		if o.json {
@@ -303,6 +295,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		o.hyperlink = "open"
 	case "false":
 		o.hyperlink = "off"
+	case "auto":
+		if a.isTTY && os.Getenv("TERM_PROGRAM") == "lumen" {
+			o.hyperlink = "copy"
+		} else {
+			o.hyperlink = "off"
+		}
 	}
 	for _, c := range [][]string{
 		{"color", o.color, "auto", "always", "never"},
@@ -334,22 +332,21 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return die(err)
 	}
 
-	var profile termenv.Profile
+	var profile theme.Profile
 	switch o.color {
 	case "always":
-		profile = termenv.ANSI256
+		profile = theme.ANSI256
 		if ct := os.Getenv("COLORTERM"); ct == "truecolor" || ct == "24bit" {
-			profile = termenv.TrueColor
+			profile = theme.TrueColor
+		} else if os.Getenv("TERM_PROGRAM") == "lumen" {
+			profile = theme.TrueColor
 		}
 	case "never":
-		profile = termenv.Ascii
+		profile = theme.Ascii
 	default:
-		profile = termenv.Ascii
+		profile = theme.Ascii
 		if a.isTTY || o.interactive {
-			profile = termenv.NewOutput(os.Stderr).EnvColorProfile()
-			if a.isTTY {
-				profile = termenv.NewOutput(out).EnvColorProfile()
-			}
+			profile = theme.DetectProfile()
 		}
 	}
 	a.painter = theme.NewPainter(profile, pal)
@@ -465,11 +462,16 @@ func (a *app) termWidth() int {
 }
 
 func (a *app) termHeight() int {
+	if !a.isTTY {
+		return 30
+	}
 	if _, h, err := term.GetSize(int(os.Stdout.Fd())); err == nil && h > 0 {
 		return h
 	}
 	return 30
 }
+
+func (a *app) isLumen() bool { return a.isTTY && os.Getenv("TERM_PROGRAM") == "lumen" }
 
 func (a *app) renderConfig(width int) render.Config {
 	o := &a.o
@@ -487,6 +489,7 @@ func (a *app) renderConfig(width int) render.Config {
 		Group:     o.long && o.group,
 		Header:    !o.noHeader,
 		Hyperlink: o.hyperlink,
+		Lumen:     a.isLumen(),
 		Peek:      o.peek,
 		Commits:   o.commits && o.long,
 		Heat:      o.heat && o.long,
@@ -552,9 +555,14 @@ func (a *app) list(w io.Writer, width int) int {
 
 	showOwner := o.long && !o.noOwner
 	showGroup := o.long && o.group
+	noStat := !o.long && !o.json && !o.peek && !o.du && !o.treemap && o.thumbs == "" &&
+		!o.classify && a.since == 0 && sortKey != "size" && sortKey != "time" && !painter.Enabled()
 	lopts := fsx.Options{
 		Hidden:    o.all,
 		Owners:    showOwner || showGroup || o.json,
+		OwnerOnly: showOwner && !showGroup && !o.json,
+		NeedGroup: showGroup || o.json,
+		NoStat:    noStat,
 		OnlyDirs:  o.onlyDirs,
 		OnlyFiles: o.onlyFiles,
 		Ignore:    o.ignore,
@@ -615,11 +623,24 @@ func (a *app) list(w io.Writer, width int) int {
 				kept = append(kept, e)
 			}
 			es = kept
-			if du {
+			if du && !o.tree {
 				fsx.ComputeDirSizes(es)
 			}
-			if o.peek || thumbs {
+			if o.peek {
 				peek.Compute(es)
+			} else if thumbs {
+				// Thumbs only prints peek text inside non-image icon tiles; skip
+				// image files so we don't open every image twice.
+				var nonImg []*fsx.Entry
+				for _, e := range es {
+					ext := strings.TrimPrefix(filepath.Ext(e.Name), ".")
+					if e.IsDir || e.Broken || !img.Supported(ext) {
+						nonImg = append(nonImg, e)
+					}
+				}
+				if len(nonImg) > 0 {
+					peek.Compute(nonImg)
+				}
 			}
 			if history && repo != nil && len(es) > 0 {
 				dir := filepath.Dir(es[0].Path)
@@ -669,6 +690,12 @@ func (a *app) list(w io.Writer, width int) int {
 			prep := prepare(openRepo(d.Path))
 			if o.tree {
 				fsx.BuildTree(d, lopts, o.level, prep)
+				if du {
+					fsx.ComputeTreeDirSizes(d, o.level)
+					if sortKey == "size" {
+						resortTree(d, sortKey, o.reverse, o.groupDirs)
+					}
+				}
 				d.Children = fsx.Prune(d.Children, func(e *fsx.Entry) bool { return keepRecent(e) && keepChanged(e) })
 			} else if kids, err := fsx.ReadDir(d.Path, lopts); err != nil {
 				d.ChildErr = err
@@ -735,6 +762,12 @@ func (a *app) list(w io.Writer, width int) int {
 
 		if o.tree {
 			fsx.BuildTree(d, lopts, o.level, prep)
+			if du {
+				fsx.ComputeTreeDirSizes(d, o.level)
+				if sortKey == "size" {
+					resortTree(d, sortKey, o.reverse, o.groupDirs)
+				}
+			}
 			if a.since > 0 || o.changed {
 				d.Children = fsx.Prune(d.Children, func(e *fsx.Entry) bool { return !e.IsDir && keepRecent(e) && keepChanged(e) })
 			}
@@ -762,6 +795,7 @@ func (a *app) list(w io.Writer, width int) int {
 		es = prep(es)
 
 		if o.treemap {
+			startDU := time.Now()
 			regens := fsx.DiskUsage(es)
 			var total int64
 			for _, e := range es {
@@ -786,6 +820,9 @@ func (a *app) list(w io.Writer, width int) int {
 				height = 20
 			}
 			r.Treemap(w, es, regens, width, height)
+			if a.isLumen() && time.Since(startDU) >= 2*time.Second {
+				fmt.Fprintf(w, "\x1b]777;notify;glint;disk map ready (%s — %s)\x1b\\", r.PrettyPath(d.Abs), render.HumanSize(total))
+			}
 			continue
 		}
 
@@ -795,4 +832,16 @@ func (a *app) list(w io.Writer, width int) int {
 		list(es)
 	}
 	return status
+}
+
+func resortTree(e *fsx.Entry, sortKey string, reverse bool, groupDirs string) {
+	if len(e.Children) == 0 {
+		return
+	}
+	fsx.Sort(e.Children, sortKey, reverse, groupDirs)
+	for _, c := range e.Children {
+		if len(c.Children) > 0 {
+			resortTree(c, sortKey, reverse, groupDirs)
+		}
+	}
 }

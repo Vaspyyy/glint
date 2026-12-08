@@ -6,14 +6,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/Vaspyyy/glint/internal/git"
-	"github.com/Vaspyyy/glint/internal/regfile"
 	"github.com/Vaspyyy/glint/internal/theme"
+	"github.com/Vaspyyy/glint/internal/walk"
 )
 
 type SysInfo struct {
@@ -65,6 +64,9 @@ type Peek struct {
 type Options struct {
 	Hidden    int // 0: skip dotfiles, 1: show them, 2: also show . and ..
 	Owners    bool
+	OwnerOnly bool // when Owners is true, skip group lookup unless NeedGroup is set
+	NeedGroup bool
+	NoStat    bool // skip lstat when only names & d_type are needed (e.g. plain -1)
 	OnlyDirs  bool
 	OnlyFiles bool
 	Ignore    []string
@@ -79,7 +81,7 @@ func (o Options) ignored(name string) bool {
 	return false
 }
 
-func newEntry(path, abs, name string, info fs.FileInfo, owners bool) *Entry {
+func newEntry(path, abs, name string, info fs.FileInfo, owners, needGroup bool) *Entry {
 	m := info.Mode()
 	e := &Entry{
 		Name: name, Path: path, Abs: abs,
@@ -96,7 +98,7 @@ func newEntry(path, abs, name string, info fs.FileInfo, owners bool) *Entry {
 			e.IsDir = st.IsDir()
 		}
 	}
-	fillSys(e, info, owners)
+	fillSys(e, info, owners, needGroup)
 	return e
 }
 
@@ -110,66 +112,12 @@ func Stat(path string, opt Options) (*Entry, error) {
 	if err != nil {
 		abs = path
 	}
-	return newEntry(path, abs, path, info, opt.Owners), nil
+	needGroup := opt.Owners && (opt.NeedGroup || !opt.OwnerOnly)
+	return newEntry(path, abs, path, info, opt.Owners, needGroup), nil
 }
 
 func ReadDir(dir string, opt Options) ([]*Entry, error) {
-	f, err := regfile.OpenDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	des, err := f.ReadDir(-1) // unlike os.ReadDir this doesn't sort; we sort later anyway
-	f.Close()
-	if err != nil && len(des) == 0 {
-		return nil, err
-	}
-	abs, aerr := filepath.Abs(dir)
-	if aerr != nil {
-		abs = dir
-	}
-
-	kept := des[:0]
-	for _, de := range des {
-		name := de.Name()
-		if opt.Hidden == 0 && strings.HasPrefix(name, ".") {
-			continue
-		}
-		if opt.ignored(name) {
-			continue
-		}
-		kept = append(kept, de)
-	}
-
-	out := make([]*Entry, len(kept))
-	Parallel(len(kept), func(i int) {
-		de := kept[i]
-		info, err := de.Info()
-		if err != nil {
-			return // vanished between readdir and lstat
-		}
-		name := de.Name()
-		out[i] = newEntry(filepath.Join(dir, name), filepath.Join(abs, name), name, info, opt.Owners)
-	})
-
-	res := out[:0]
-	for _, e := range out {
-		if e == nil || (opt.OnlyDirs && !e.IsDir) || (opt.OnlyFiles && e.IsDir) {
-			continue
-		}
-		res = append(res, e)
-	}
-
-	if opt.Hidden >= 2 && !opt.OnlyFiles {
-		var dots []*Entry
-		for _, n := range []string{".", ".."} {
-			p := filepath.Join(dir, n)
-			if info, err := os.Lstat(p); err == nil {
-				dots = append(dots, newEntry(p, filepath.Join(abs, n), n, info, opt.Owners))
-			}
-		}
-		res = append(dots, res...)
-	}
-	return res, nil
+	return readDirNative(dir, opt)
 }
 
 // Parallel runs fn(0..n-1) on a small worker pool; tiny inputs stay sequential.
@@ -182,7 +130,7 @@ func ParallelMin(n, threshold int, fn func(int)) {
 		}
 		return
 	}
-	workers := min(runtime.GOMAXPROCS(0)*2, n)
+	workers := min(runtime.GOMAXPROCS(0), n)
 	var next atomic.Int64
 	var wg sync.WaitGroup
 	for range workers {
@@ -201,67 +149,151 @@ func ParallelMin(n, threshold int, fn func(int)) {
 	wg.Wait()
 }
 
-// BuildTree fills Children recursively. prepare runs on every level so the
-// caller can attach git status, filter and sort.
+// BuildTree fills Children recursively in parallel. prepare runs on every
+// level so the caller can attach git status, filter and sort.
 func BuildTree(root *Entry, opt Options, maxDepth int, prepare func([]*Entry) []*Entry) {
 	if opt.Hidden > 1 {
 		opt.Hidden = 1
 	}
-	buildTree(root, opt, 1, maxDepth, prepare)
-}
-
-func buildTree(e *Entry, opt Options, depth, maxDepth int, prepare func([]*Entry) []*Entry) {
-	if maxDepth > 0 && depth > maxDepth {
-		return
+	type task struct {
+		e     *Entry
+		depth int
 	}
-	kids, err := ReadDir(e.Path, opt)
-	if err != nil {
-		e.ChildErr = err
-		return
-	}
-	if prepare != nil {
-		kids = prepare(kids)
-	}
-	e.Children = kids
-	for _, k := range kids {
-		if k.IsDir && !k.IsLink { // never follow symlinked dirs: no cycles
-			buildTree(k, opt, depth+1, maxDepth, prepare)
-		}
-	}
-}
-
-// ComputeDirSizes sets DirSize (apparent size of all contained files).
-func ComputeDirSizes(es []*Entry) {
+	var (
+		mu       sync.Mutex
+		cond     = sync.NewCond(&mu)
+		queue    = []task{{root, 1}}
+		inflight = 1
+	)
+	workers := min(runtime.GOMAXPROCS(0), 12)
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, runtime.GOMAXPROCS(0)*2)
-	for _, e := range es {
-		if !e.IsDir || e.IsLink || e.HasDirSize || e.Name == ".." {
-			continue
-		}
+	for range workers {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			e.DirSize = dirSize(e.Path)
-			e.HasDirSize = true
+			var next []task
+			for {
+				mu.Lock()
+				for len(queue) == 0 && inflight > 0 {
+					cond.Wait()
+				}
+				if len(queue) == 0 {
+					mu.Unlock()
+					return
+				}
+				t := queue[len(queue)-1]
+				queue = queue[:len(queue)-1]
+				mu.Unlock()
+
+				next = next[:0]
+				if maxDepth <= 0 || t.depth <= maxDepth {
+					kids, err := ReadDir(t.e.Path, opt)
+					if err != nil {
+						t.e.ChildErr = err
+					} else {
+						if prepare != nil {
+							kids = prepare(kids)
+						}
+						t.e.Children = kids
+						if maxDepth <= 0 || t.depth < maxDepth {
+							for _, k := range kids {
+								if k.IsDir && !k.IsLink { // never follow symlinked dirs: no cycles
+									next = append(next, task{k, t.depth + 1})
+								}
+							}
+						}
+					}
+				}
+
+				mu.Lock()
+				if len(next) > 0 {
+					queue = append(queue, next...)
+					inflight += len(next)
+				}
+				inflight--
+				if inflight == 0 {
+					cond.Broadcast()
+				} else if len(next) > 0 {
+					cond.Signal()
+				}
+				mu.Unlock()
+			}
 		}()
 	}
 	wg.Wait()
 }
 
-func dirSize(root string) int64 {
-	var total int64
-	filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
+// ComputeTreeDirSizes computes DirSize for every directory in an already-built
+// tree bottom-up in O(N). Only leaf directories cut off by maxDepth run a
+// walk to measure their unexpanded contents.
+func ComputeTreeDirSizes(root *Entry, maxDepth int) {
+	var leafDirs []*Entry
+	var collect func(e *Entry, depth int)
+	collect = func(e *Entry, depth int) {
+		for _, k := range e.Children {
+			if !k.IsDir || k.IsLink || k.Name == ".." {
+				continue
+			}
+			if maxDepth > 0 && depth >= maxDepth && k.Children == nil && k.ChildErr == nil {
+				leafDirs = append(leafDirs, k)
+			} else {
+				collect(k, depth+1)
+			}
 		}
-		if info, err := d.Info(); err == nil {
-			total += info.Size()
+	}
+	collect(root, 1)
+	if len(leafDirs) > 0 {
+		ComputeDirSizes(leafDirs)
+	}
+	var sum func(e *Entry) int64
+	sum = func(e *Entry) int64 {
+		var total int64
+		for _, k := range e.Children {
+			if k.IsDir && !k.IsLink {
+				if k.HasDirSize {
+					total += k.DirSize
+				} else {
+					sz := sum(k)
+					k.DirSize = sz
+					k.HasDirSize = true
+					total += sz
+				}
+			} else {
+				total += k.Size
+			}
 		}
-		return nil
-	})
-	return total
+		return total
+	}
+	sum(root)
+}
+
+// ComputeDirSizes sets DirSize (apparent size of all contained files).
+func ComputeDirSizes(es []*Entry) {
+	var dirs []*Entry
+	for _, e := range es {
+		if !e.IsDir || e.IsLink || e.HasDirSize || e.Name == ".." {
+			continue
+		}
+		dirs = append(dirs, e)
+	}
+	if len(dirs) == 1 {
+		dirs[0].DirSize = walk.DirApparentSize(dirs[0].Path)
+		dirs[0].HasDirSize = true
+		return
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, min(runtime.GOMAXPROCS(0), 8))
+	for _, e := range dirs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			e.DirSize = walk.DirApparentSize(e.Path)
+			e.HasDirSize = true
+		}()
+	}
+	wg.Wait()
 }
 
 // Prune drops directories whose subtree ended up empty after filtering

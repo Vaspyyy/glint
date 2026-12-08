@@ -3,10 +3,10 @@ package project
 import (
 	"bytes"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Vaspyyy/glint/internal/fsx"
 	"github.com/Vaspyyy/glint/internal/git"
@@ -72,8 +72,25 @@ func Collect(dir string, repo *git.Repo) *Stats {
 	st := &Stats{Info: Detect(dir, nil), Repo: repo}
 	var files []string
 	if repo != nil {
-		st.Last = repo.LastCommit()
-		files = repo.TrackedFiles(dir)
+		// Launch LastCommit concurrently with reading .git/index.
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			st.Last = repo.LastCommit()
+		}()
+		if entries, ok := repo.TrackedEntries(dir); ok {
+			files = make([]string, 0, len(entries))
+			for i := range entries {
+				e := &entries[i]
+				if !e.IsDir && e.Mode.IsRegular() && e.Size <= maxFileSize {
+					files = append(files, e.Abs)
+				}
+			}
+		} else {
+			files = repo.TrackedFiles(dir)
+		}
+		wg.Wait()
 	} else {
 		filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
@@ -101,17 +118,19 @@ func Collect(dir string, repo *git.Repo) *Stats {
 		lines, todos int
 	}
 	results := make([]res, len(files))
+	bufPool := sync.Pool{New: func() any { b := make([]byte, 0, 64<<10); return &b }}
 	fsx.ParallelMin(len(files), 16, func(i int) {
 		ext := strings.ToLower(filepath.Ext(files[i]))
 		if _, ok := langs[ext]; !ok {
 			return
 		}
-		info, err := os.Lstat(files[i])
-		if err != nil || !info.Mode().IsRegular() || info.Size() > maxFileSize {
-			return
+		bp := bufPool.Get().(*[]byte)
+		b, err := regfile.ReadInto(files[i], (*bp)[:0], maxFileSize+1)
+		if cap(b) <= 256<<10 {
+			*bp = b[:0]
 		}
-		b, err := regfile.Read(files[i], 0)
-		if err != nil || bytes.IndexByte(b[:min(len(b), 8000)], 0) >= 0 {
+		defer bufPool.Put(bp)
+		if err != nil || len(b) > maxFileSize || bytes.IndexByte(b[:min(len(b), 8000)], 0) >= 0 {
 			return
 		}
 		n := bytes.Count(b, []byte{'\n'})
